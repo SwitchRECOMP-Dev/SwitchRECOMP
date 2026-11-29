@@ -13,6 +13,7 @@
 #include <X11/keysym.h>
 #include <GL/glx.h>
 #include <dlfcn.h>
+#include <dirent.h>
 #include <time.h>
 
 static Display* dpy; static Window win; static Atom wm_delete, a_state, a_fs; static Cursor g_blank;
@@ -45,6 +46,9 @@ static struct {
   void* (*GetJoystick)(SDLGC*); u8 (*JoyButton)(void*, int); u8 (*Hat)(void*, int); i16 (*JoyAxis)(void*, int);
   SWRBind (*GetBind)(SDLGC*, int);
   int (*NumButtons)(void*); int (*NumAxes)(void*); int (*NumHats)(void*); const char* (*Mapping)(SDLGC*);
+  /* optional (SDL >= 2.0.14): Joy-Con IMU */
+  int (*HasSensor)(SDLGC*, int); int (*SetSensorEnabled)(SDLGC*, int, int); int (*GetSensorData)(SDLGC*, int, float*, int);
+  int (*PowerLevel)(void*); /* SDL_JoystickCurrentPowerLevel */
 } sdl;
 
 static SDLGC* g_pad_gc[2]; static int g_pad_idx[2]={-1,-1}; static int g_pad_joycon[2]; static u64 g_pad_scan[2];
@@ -62,6 +66,11 @@ static void sdl_load(void){
                    "SDL_GameControllerGetJoystick","SDL_JoystickGetButton","SDL_JoystickGetHat","SDL_JoystickGetAxis","SDL_GameControllerGetBindForButton",
                    "SDL_JoystickNumButtons","SDL_JoystickNumAxes","SDL_JoystickNumHats","SDL_GameControllerMapping","SDL_PumpEvents"};
   for(int i=0;i<21;i++){ *f[i]=dlsym(h,n[i]); if(!*f[i]){ memset(&sdl,0,sizeof sdl); return; } }
+  /* sensor API is optional: an older SDL still keeps button/axis support */
+  sdl.HasSensor=dlsym(h,"SDL_GameControllerHasSensor");
+  sdl.SetSensorEnabled=dlsym(h,"SDL_GameControllerSetSensorEnabled");
+  sdl.GetSensorData=dlsym(h,"SDL_GameControllerGetSensorData");
+  sdl.PowerLevel=dlsym(h,"SDL_JoystickCurrentPowerLevel");
   /* buttons by position like on windows, also for nintendo controllers that SDL would map by label */
   sdl.SetHint("SDL_GAMECONTROLLER_USE_BUTTON_LABELS","0");
   sdl.SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS","1");
@@ -69,6 +78,51 @@ static void sdl_load(void){
 }
 
 static i32 dz(i32 v){ return (v>-7000 && v<7000)? 0 : v; }
+
+/* SDL shuffles the Joy-Con IMU axes into its PlayStation-like frame and, in the default
+   horizontal (mini-gamepad) mode, swaps two more axes. Undo that so the Switch HID state
+   sees the controller's own axes: at rest accel becomes (0,0,-1) in g. */
+static void sensor_to_switch(float out[3], const float s[3], int left){
+  out[0]=-s[0];
+  out[1]= left? s[2] : -s[2];
+  out[2]=-s[1];
+}
+
+/* SDL's evdev backend does not expose the Joy-Con battery, but hid-nintendo publishes the
+   five charge levels it decodes from the HID report as a power_supply capacity_level. Product
+   0x2006 is the left Joy-Con, 0x2007 the right one. Poll at 1 Hz, sysfs is slow. */
+static int battery_sysfs(int pad, int left){
+  static u64 next[2]; static int cached[2];
+  u64 now=plat_ns(); if(now<next[pad]) return cached[pad];
+  next[pad]=now+1000000000ull; cached[pad]=-1;
+  char dir[256]; DIR* d=opendir("/sys/bus/hid/drivers/nintendo"); if(!d) return -1;
+  struct dirent* de;
+  while((de=readdir(d))){
+    if(de->d_name[0]=='.') continue;
+    snprintf(dir,sizeof dir,"/sys/bus/hid/drivers/nintendo/%s/id/product",de->d_name);
+    FILE* f=fopen(dir,"r"); if(!f) continue;
+    unsigned prod=0; int ok=fscanf(f,"%x",&prod)==1; fclose(f);
+    if(!ok || prod!=(unsigned)(left? 0x2006:0x2007)) continue;
+    char ps[256]; snprintf(ps,sizeof ps,"/sys/bus/hid/drivers/nintendo/%s/power_supply",de->d_name);
+    DIR* pd=opendir(ps); if(!pd) continue;
+    struct dirent* pe;
+    while((pe=readdir(pd))){
+      if(pe->d_name[0]=='.') continue;
+      snprintf(dir,sizeof dir,"/sys/bus/hid/drivers/nintendo/%s/power_supply/%s/capacity_level",de->d_name,pe->d_name);
+      FILE* q=fopen(dir,"r"); if(!q) continue;
+      char v[64]={0}; if(fgets(v,sizeof v,q)){
+        if(!strncmp(v,"Critical",8)) cached[pad]=5;
+        else if(!strncmp(v,"Low",3)) cached[pad]=20;
+        else if(!strncmp(v,"Normal",6)) cached[pad]=50;
+        else if(!strncmp(v,"High",4)) cached[pad]=80;
+        else if(!strncmp(v,"Full",4)) cached[pad]=100;
+      }
+      fclose(q); if(cached[pad]>=0) break;
+    }
+    closedir(pd); if(cached[pad]>=0) break;
+  }
+  closedir(d); return cached[pad];
+}
 
 /* a semantic SDL button (A, B, L, R, ZL...) can sit on a different raw index on each Joy-Con */
 static int raw_btn(SDLGC* g, int button){
@@ -96,6 +150,11 @@ static void pad_poll(int n, u64* b, i32* lx, i32* ly, i32* rx, i32* ry){
       void* jj=sdl.GetJoystick(*gc);
       if(jj) LOG("controllers: pad%d raw buttons=%d axes=%d hats=%d mapping=%s\n",n+1,
                  sdl.NumButtons(jj),sdl.NumAxes(jj),sdl.NumHats(jj),sdl.Mapping(*gc)); }
+    if(sdl.HasSensor && sdl.SetSensorEnabled){
+      int imu=0;
+      for(int t=1;t<=2;t++) if(sdl.HasSensor(*gc,t)){ sdl.SetSensorEnabled(*gc,t,1); imu=1; }
+      LOG("controllers: pad%d IMU %s\n",n+1,imu? "enabled":"not available");
+    }
   }
   SDLGC* g=*gc;
   int lside=(g_pad_left>>n)&1;
@@ -139,6 +198,36 @@ static void pad_poll(int n, u64* b, i32* lx, i32* ly, i32* rx, i32* ry){
   /* a single Joy-Con (R) reports its stick as the right stick, the (L) as the left one */
   if((g_pad_left>>n)&1){ if(!*lx && !*ly){ *lx=dz(x); *ly=dz(y); } if(!*rx && !*ry){ *rx=dz(x2); *ry=dz(y2); } }
   else { if(!*rx && !*ry){ *rx=dz(x); *ry=dz(y); } if(!*lx && !*ly){ *lx=dz(x2); *ly=dz(y2); } }
+  /* Joy-Con IMU: SDL sensor types 1=accel (m/s^2), 2=gyro (rad/s). With no sensor the
+     default accel below still converts to the Switch's at-rest (0,0,-1) g vector. */
+  { float gs[3]={0,0,0}, as[3]={0,9.80665f,0};
+    if(sdl.GetSensorData){ sdl.GetSensorData(g,2,gs,3); sdl.GetSensorData(g,1,as,3); }
+    sensor_to_switch(g_pad[n].gyro,gs,lside);
+    float ag[3]; sensor_to_switch(ag,as,lside);
+    for(int k=0;k<3;k++) g_pad[n].accel[k]=ag[k]/9.80665f;
+    for(int k=0;k<3;k++){
+      g_pad[n].angle[k]+=g_pad[n].gyro[k]/60.f;
+      while(g_pad[n].angle[k]>3.14159f) g_pad[n].angle[k]-=6.28318f;
+      while(g_pad[n].angle[k]<-3.14159f) g_pad[n].angle[k]+=6.28318f;
+    }
+    if(padtest_on){ static float lgg[2][3], laa[2][3]; static int gseen;
+      int ch=!gseen;
+      for(int k=0;k<3;k++){ float d=g_pad[n].gyro[k]-lgg[n][k], e=g_pad[n].accel[k]-laa[n][k];
+        if(d>0.02f || d<-0.02f || e>0.02f || e<-0.02f) ch=1; }
+      if(ch){ gseen=1; memcpy(lgg[n],g_pad[n].gyro,sizeof lgg[n]); memcpy(laa[n],g_pad[n].accel,sizeof laa[n]);
+        LOG("sensor: pad%d gyro=%0.3f,%0.3f,%0.3f accel=%0.3f,%0.3f,%0.3f\n",n+1,
+            g_pad[n].gyro[0],g_pad[n].gyro[1],g_pad[n].gyro[2],
+            g_pad[n].accel[0],g_pad[n].accel[1],g_pad[n].accel[2]); } }
+  }
+  /* battery level for the F6 indicator: SDL levels -1 unknown, 0 empty, 1 low, 2 medium, 3 full, 4 wired */
+  g_pad[n].battery=-1;
+  if(sdl.PowerLevel){ void* jj=joy? joy : (sdl.GetJoystick? sdl.GetJoystick(g):NULL);
+    if(jj){ int lv=sdl.PowerLevel(jj);
+      if(lv==0) g_pad[n].battery=5; else if(lv==1) g_pad[n].battery=20;
+      else if(lv==2) g_pad[n].battery=70; else if(lv==3) g_pad[n].battery=100;
+      else if(lv==4) g_pad[n].battery=101; /* powered over USB, no battery gauge */ } }
+  if(g_pad[n].battery<0 || g_pad[n].battery<101){ /* evdev reports UNKNOWN: read hid-nintendo's five-level gauge */
+    int sb=battery_sysfs(n,lside); if(sb>=0) g_pad[n].battery=sb; }
   /* while the F6 window is open, log every change in the raw SDL report */
   if(padtest_on){ static u64 lb[2]; static i32 la[2][6]; static int init;
     u64 rb=0; i32 ra[6]; for(int k=0;k<16;k++) if(sdl.Button(g,k)) rb|=1ull<<k; for(int k=0;k<6;k++) ra[k]=sdl.Axis(g,k);
@@ -166,7 +255,13 @@ static void pad_test_dump(void){
     P("  Switch: buttons=%016llx  L=(%d,%d) R=(%d,%d)\n  pressed:",
       (unsigned long long)g_pad[i].buttons,g_pad[i].lx,g_pad[i].ly,g_pad[i].rx,g_pad[i].ry);
     int any=0; for(int b=0;b<16;b++) if((g_pad[i].buttons>>b)&1){ P(" %s",bn[b]); any=1; }
-    if(!any) P(" -"); P("\n\n");
+    if(!any) P(" -");
+    P("\n  IMU: accel=%0.3f,%0.3f,%0.3f g  gyro=%0.3f,%0.3f,%0.3f rad/s  angle=%0.3f,%0.3f,%0.3f rad\n",
+      g_pad[i].accel[0],g_pad[i].accel[1],g_pad[i].accel[2],
+      g_pad[i].gyro[0],g_pad[i].gyro[1],g_pad[i].gyro[2],
+      g_pad[i].angle[0],g_pad[i].angle[1],g_pad[i].angle[2]);
+    int bt=g_pad[i].battery;
+    P("  Battery: %s\n\n", bt<0? "unknown" : bt==101? "USB powered" : bt>=100? "full" : bt>=80? "high" : bt>=50? "medium" : bt>=20? "low" : "empty");
   }
   P("System buttons: capture=%u home=%u\n\n",g_capture_button?1:0,g_home_button?1:0);
   P("F9 = fresh snapshot. The log has the same dump.");
@@ -196,6 +291,23 @@ static void padtest_panel(int ox, int side, int pad){
   XSetForeground(dpy,padtest_gc,0xffffff);
   XDrawString(dpy,padtest_win,padtest_gc,ox+10,100,side? "Joy-Con (L) - sideways" : "Joy-Con (R) - sideways",23);
   XDrawString(dpy,padtest_win,padtest_gc,ox+10,y0+h+55,pad>=0? (g_pad_gc[pad]? "connected" : "disconnected") : "no pad",pad>=0? 9:6);
+  /* the Switch controller-test screen lights the player LED of the Joy-Con under test */
+  for(int i=0;i<4;i++){ XSetForeground(dpy,padtest_gc, i==pad? 0x00ff00 : 0x454545);
+    XFillArc(dpy,padtest_win,padtest_gc,ox+205+i*14-4,84,8,8,0,360*64); }
+  XSetForeground(dpy,padtest_gc,0xffffff); XDrawString(dpy,padtest_win,padtest_gc,ox+265,92,"TEST",4);
+  /* battery: SDL only exposes five coarse levels, so draw a four-segment gauge + the state */
+  int bat=g_pad[pad].battery, seg= bat>=100? 4 : bat>=80? 3 : bat>=50? 2 : bat>=20? 1 : 0;
+  const char* bl = bat<0? "BAT ?" : bat==101? "BAT USB" : bat>=100? "BAT FULL" : bat>=80? "BAT HIGH" : bat>=50? "BAT MID" : bat>=20? "BAT LOW" : "BAT EMPTY";
+  XSetForeground(dpy,padtest_gc,0x808080); XDrawRectangle(dpy,padtest_win,padtest_gc,ox+310,82,62,10);
+  for(int i=0;i<4;i++) if(i<seg || bat>=100){ XSetForeground(dpy,padtest_gc,seg<=1? 0xff4040 : seg<=2? 0xffff00 : 0x00ff00);
+    XFillRectangle(dpy,padtest_win,padtest_gc,ox+312+i*15,84,12,6); }
+  XSetForeground(dpy,padtest_gc,0xffffff); XDrawString(dpy,padtest_win,padtest_gc,ox+310,108,bl,strlen(bl));
+  /* small tilt bubble: the dot follows the accelerometer X/Y axes */
+  XSetForeground(dpy,padtest_gc,0x808080); XDrawArc(dpy,padtest_win,padtest_gc,ox+2,72,16,16,0,360*64);
+  int dx=(int)(g_pad[pad].accel[0]*8.f), dy=(int)(g_pad[pad].accel[1]*8.f);
+  if(dx>7)dx=7; if(dx<-7)dx=-7; if(dy>7)dy=7; if(dy<-7)dy=-7;
+  XSetForeground(dpy,padtest_gc,0xffff00); XFillArc(dpy,padtest_win,padtest_gc,ox+8+dx,78+dy,5,5,0,360*64);
+  XSetForeground(dpy,padtest_gc,0xffffff); XDrawString(dpy,padtest_win,padtest_gc,ox+24,86,"IMU",3);
   if(side){
     /* Left Joy-Con turned counter-clockwise: rail on top, stick on the left, D-pad on the right. */
     padtest_circ(ox+140,y0-8,10,"SL/R", (b>>7)&1);
@@ -231,6 +343,11 @@ static void padtest_panel(int ox, int side, int pad){
   int cx=ox+(side? 100:280), cy=y0+75;
   XSetForeground(dpy,padtest_gc,0x606060); XFillArc(dpy,padtest_win,padtest_gc,cx-28,cy-28,56,56,0,360*64);
   XSetForeground(dpy,padtest_gc,0xffff00); XFillArc(dpy,padtest_win,padtest_gc,cx+sx/1800-6,cy-sy/1800-6,12,12,0,360*64);
+  char imu[180];
+  snprintf(imu,sizeof imu,"IMU gyro %+0.2f,%+0.2f,%+0.2f rad/s  accel %+0.2f,%+0.2f,%+0.2f g",
+           g_pad[pad].gyro[0],g_pad[pad].gyro[1],g_pad[pad].gyro[2],
+           g_pad[pad].accel[0],g_pad[pad].accel[1],g_pad[pad].accel[2]);
+  XSetForeground(dpy,padtest_gc,0xffffff); XDrawString(dpy,padtest_win,padtest_gc,ox+10,y0+h+75,imu,strlen(imu));
 }
 
 static void padtest_draw(void){

@@ -57,6 +57,19 @@ static void pad_state(u8* st, const PadState* p){
   i32 s4[4]={p->lx,p->ly,p->rx,p->ry}; memcpy(st+HO_HidNpadCommonState_analog_stick_l,s4,16);
 }
 
+/* HidSixAxisSensorState: delta_time, sampling_number, acceleration (g), angular velocity
+   (rad/s), angle (rad), a 3x3 direction matrix and attributes. One state per controller. */
+static void six_state(const PadState* p, u8* st){
+  static const float dir[9]={1,0,0, 0,1,0, 0,0,1};
+  memset(st,0,HS_HidSixAxisSensorState);
+  memcpy(st,&g_samp,8); memcpy(st+8,&g_samp,8);
+  memcpy(st+HO_HidSixAxisSensorState_acceleration,p->accel,12);
+  memcpy(st+HO_HidSixAxisSensorState_angular_velocity,p->gyro,12);
+  memcpy(st+HO_HidSixAxisSensorState_angle,p->angle,12);
+  memcpy(st+HO_HidSixAxisSensorState_direction,dir,sizeof dir);
+  u32 attr=1; memcpy(st+HO_HidSixAxisSensorState_attributes,&attr,4);
+}
+
 void hid_update(void){
   if(!g_hid_shm) return;
   u8* b=kshmem_ptr(g_hid_shm);
@@ -87,20 +100,18 @@ void hid_update(void){
   u8 z[0x28]; memset(z,0,sizeof z); memcpy(z,&g_samp,8);
   for(int i=2;i<10;i++){ if(i==8) continue; u8* e=b+HO_HidSharedMemory_npad+i*HS_HidNpadSharedMemoryEntry;
     lifo_push(e+HO_HidNpadInternalState_full_key_lifo,HS_HidNpadCommonStateAtomicStorage,z,0x28,g_samp); }
-  /* six-axis: at rest, gravity down */
-  u8 six[HS_HidSixAxisSensorState]; memset(six,0,sizeof six);
-  memcpy(six,&g_samp,8); memcpy(six+8,&g_samp,8);
-  float acc[3]={0,0,-1}; memcpy(six+HO_HidSixAxisSensorState_acceleration,acc,12);
-  float dir[9]={1,0,0, 0,1,0, 0,0,1}; memcpy(six+HO_HidSixAxisSensorState_direction,dir,36);
-  u32 sattr=1; memcpy(six+HO_HidSixAxisSensorState_attributes,&sattr,4);
-  lifo_push(e0+HO_HidNpadInternalState_full_key_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,six,sizeof six,g_samp);
-  lifo_push(e0+HO_HidNpadInternalState_joy_dual_left_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,six,sizeof six,g_samp);
-  lifo_push(e0+HO_HidNpadInternalState_joy_dual_right_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,six,sizeof six,g_samp);
-  lifo_push(e0+HO_HidNpadInternalState_joy_left_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,six,sizeof six,g_samp);
-  lifo_push(e0+HO_HidNpadInternalState_joy_right_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,six,sizeof six,g_samp);
-  lifo_push(e1+HO_HidNpadInternalState_joy_left_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,six,sizeof six,g_samp);
-  lifo_push(e1+HO_HidNpadInternalState_joy_right_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,six,sizeof six,g_samp);
-  lifo_push(eh+HO_HidNpadInternalState_handheld_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,six,sizeof six,g_samp);
+  /* six-axis: one live IMU state per Joy-Con */
+  u8 six0[HS_HidSixAxisSensorState], six1[HS_HidSixAxisSensorState];
+  six_state(&g_pad[0],six0); six_state(&g_pad[1],six1);
+  lifo_push(e0+HO_HidNpadInternalState_full_key_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,six0,sizeof six0,g_samp);
+  lifo_push(e0+HO_HidNpadInternalState_joy_dual_left_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,six0,sizeof six0,g_samp);
+  lifo_push(e0+HO_HidNpadInternalState_joy_dual_right_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,six0,sizeof six0,g_samp);
+  lifo_push(e0+HO_HidNpadInternalState_joy_left_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,six0,sizeof six0,g_samp);
+  lifo_push(e0+HO_HidNpadInternalState_joy_right_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,six0,sizeof six0,g_samp);
+  lifo_push(e1+HO_HidNpadInternalState_full_key_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,six1,sizeof six1,g_samp);
+  lifo_push(e1+HO_HidNpadInternalState_joy_left_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,six1,sizeof six1,g_samp);
+  lifo_push(e1+HO_HidNpadInternalState_joy_right_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,six1,sizeof six1,g_samp);
+  lifo_push(eh+HO_HidNpadInternalState_handheld_six_axis_sensor_lifo,HS_HidSixAxisSensorStateAtomicStorage,six0,sizeof six0,g_samp);
   /* touch */
   u8 ts[HS_HidTouchScreenState]; memset(ts,0,sizeof ts); memcpy(ts,&g_samp,8);
   if(g_pad[0].touch){ u32 cnt=1; memcpy(ts+HO_HidTouchScreenState_count,&cnt,4);
@@ -200,6 +211,8 @@ static void pad_styles_setup(void){ if(!g_hid_shm) return; u8* b=kshmem_ptr(g_hi
 void svc_hid_init(void){
   g_no_pad2=!!getenv("SWR_NO_PAD2");
   g_pads_connected=1;
+  g_pad[0].accel[2]=g_pad[1].accel[2]=-1.f; /* gravity down until a backend reports real IMU data */
+  g_pad[0].battery=g_pad[1].battery=-1; /* unknown until the backend reads the controller */
   g_hid_shm=kshmem_new(0x40000,"hid"); kobj_ref(&g_hid_shm->o);
   u8* b=kshmem_ptr(g_hid_shm);
   pad_styles_setup();

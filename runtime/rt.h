@@ -315,7 +315,9 @@ u64  romfs_size(void);
 int  romfs_read(u64 off, void* dst, u64 size);
 
 /* ======================================================= frontend and input */
-typedef struct { u64 buttons; i32 lx, ly, rx, ry; int touch, tx, ty; } PadState;
+/* accel is in g (rest = 0,0,-1), gyro in rad/s, angle in radians: Switch HID six-axis units */
+typedef struct { u64 buttons; i32 lx, ly, rx, ry; int touch, tx, ty;
+                 float accel[3], gyro[3], angle[3]; int battery; /* 0..100, -1 unknown */ } PadState;
 
 extern PadState g_pad[2];
 extern volatile u32 g_pads_connected;   /* bit 0: player 1 (always), bit 1: second controller */
