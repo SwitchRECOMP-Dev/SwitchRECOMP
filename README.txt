@@ -115,6 +115,8 @@ Third-party components
   Hind, Barlow Semi Condensed (OFL)    tool text     tool\fonts\OFL-*.txt
   SDL2, SDL2_ttf, SDL2_image (zlib)    tool          (linked into SwitchRecomp.exe,
     with FreeType, libpng, libjpeg-turbo and zlib under their own licenses)
+  zlib (zlib license)                   F6 PNG        system libz on Linux
+  Joy-Con illustration by 0 Noctis 0    F6 picture    Wikimedia Commons, public domain
   SPIRV-Cross (Khronos, Apache 2.0)     LSFG shaders  runtime\spvc\LICENSE-SPIRV-Cross.txt
   texture2ddecoder (MIT)                BCn textures  runtime\bcn\LICENSE_texture2ddecoder.txt
   TCC (LGPL)                            tcc\COPYING.txt

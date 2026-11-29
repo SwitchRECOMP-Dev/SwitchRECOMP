@@ -555,9 +555,10 @@ static void guest_backtrace(CPU* c){
    applet even launches. with one controller connected the applet returns right away: 1 player, No.1. SWR_NO_HLE=1
    turns this off */
 static void hle_ctrl_support(CPU* RESTRICT c, u64 entry){ (void)entry;
-  u64 info=c->x[0]; if(info>=AS_BASE && info<AS_SIZE){ u32 v[2]={1,0}; memcpy(GP(info),v,8); }   /* playerCount=1 (+pad), selectedId=No1 */
+  u64 info=c->x[0]; u32 players= g_no_pad2? 1:2;
+  if(info>=AS_BASE && info<AS_SIZE){ u32 v[2]={players,0}; memcpy(GP(info),v,8); }   /* playerCount (+pad), selectedId=No1 */
   c->x[0]=0; c->pc=c->x[30];   /* return like RET: callers check pc == their return address */
-  static int said; if(!said){ said=1; LOG("hid: ShowControllerSupport answered by the runtime (1 player, controller 1)\n"); } }
+  static int said; if(!said){ said=1; LOG("hid: ShowControllerSupport answered by the runtime (%u players, controller 1)\n",players); } }
 
 static void hle_ctrl_other(CPU* RESTRICT c, u64 entry){ (void)entry; c->x[0]=0; c->pc=c->x[30];
   static int said; if(!said){ said=1; LOG("hid: controller applet call answered by the runtime (ok)\n"); } }

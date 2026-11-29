@@ -310,7 +310,7 @@ def build_runtime(cc, out, target_win, backend, say, opt='2'):
         if backend == 'win32': cmd += ['-lmfplat', '-lmfreadwrite', '-lmfuuid', '-lole32']
     else:
         cmd += ['-lpthread', '-ldl', '-lm', '-rdynamic']
-        if backend == 'x11': cmd += ['-lX11', '-lGL']
+        if backend == 'x11': cmd += ['-lX11', '-lGL', '-lz']
     err = run_cc(cmd, cc)
     if err: raise SystemExit('Runtime build failed:\n' + err[-4000:])
 

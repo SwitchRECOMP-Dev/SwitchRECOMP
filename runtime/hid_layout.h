@@ -63,6 +63,8 @@
 #define HO_HidNpadSixAxisSensorLifo_storage 0x20
 #define HS_HidSixAxisSensorStateAtomicStorage 0x68
 #define HO_HidSixAxisSensorState_acceleration 0x10
+#define HO_HidSixAxisSensorState_angular_velocity 0x1c
+#define HO_HidSixAxisSensorState_angle 0x28
 #define HO_HidSixAxisSensorState_attributes 0x58
 #define HO_HidSixAxisSensorState_direction 0x34
 #define HO_HidSharedMemory_home_button 0x4c00

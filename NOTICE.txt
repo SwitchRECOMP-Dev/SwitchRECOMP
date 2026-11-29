@@ -34,3 +34,6 @@ Background music decoders: dr_wav/dr_mp3 by David Reid and stb_vorbis by
 Sean Barrett and contributors. Their licenses are retained in tool/audio_decode/.
 Windows tool build libraries: SDL2, SDL2_image, SDL2_ttf (including FreeType and
 HarfBuzz); copyright/license notices are retained under tool/deps/.
+The Linux runtime's F6 background decoder uses zlib (zlib license), linked as the
+system libz. The F6 controller pictures are derived from "Nintendo Switch Joy-Con
+illustration" by 0 Noctis 0 (Wikimedia Commons, public domain).
