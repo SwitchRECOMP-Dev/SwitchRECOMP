@@ -184,7 +184,11 @@ static void pad_poll(int n, u64* b, i32* lx, i32* ly, i32* rx, i32* ry){
       if(rb&(1ull<<2)) *b|=(1ull<<24)|(1ull<<26);      /* LeftSL + generic SL */
       if(rb&(1ull<<4)) *b|=(1ull<<25)|(1ull<<27);      /* LeftSR + generic SR */
       RBIT(5,11); RBIT(6,4);                           /* -, stick click */
-      RBIT(7,2); RBIT(8,1); RBIT(9,0); RBIT(10,3);     /* Up->X, Down->B, Left->A, Right->Y */
+      /* The left Joy-Con has directional buttons, not face buttons. Report them as Switch
+         D-pad bits: with NpadJoyHoldType_Horizontal the SDK translates them to A/B/X/Y by
+         physical position (Down->A, Left->B, Right->X, Up->Y). Sending face bits directly is
+         wrong because the SDK does not translate those. */
+      RBIT(7,13); RBIT(8,15); RBIT(9,12); RBIT(10,14); /* Up, Down, Left, Right */
     } else {
       if(rb&(1ull<<9)) g_home_button=1;
       RBIT(0,1); RBIT(1,0); RBIT(2,2); RBIT(3,3);      /* B, A, X, Y */
@@ -326,14 +330,16 @@ static void padtest_panel(int ox, int side, int pad){
     padtest_circ(ox+215,y0-8,10,"SR/ZR",(b>>9)&1);
     padtest_circ(ox+22,y0+35,11,"L",    (b>>6)&1);
     padtest_circ(ox+22,y0+110,11,"ZL",  (b>>8)&1);
-    padtest_circ(ox+245,y0+35,11,"Y",   (b>>3)&1);
-    padtest_circ(ox+215,y0+75,11,"X",   (b>>2)&1);
-    padtest_circ(ox+275,y0+75,11,"B",   (b>>1)&1);
-    padtest_circ(ox+245,y0+115,11,"A",  (b>>0)&1);
+    /* The left Joy-Con has D-pad buttons, not face buttons. Display them by their real
+       names; the SDK converts them to face buttons by position for horizontal hold. */
+    padtest_circ(ox+245,y0+35,11,"Up",   (b>>13)&1);
+    padtest_circ(ox+215,y0+75,11,"Left", (b>>12)&1);
+    padtest_circ(ox+275,y0+75,11,"Right",(b>>14)&1);
+    padtest_circ(ox+245,y0+115,11,"Down",(b>>15)&1);
     padtest_circ(ox+345,y0+35,10,"Capture",g_capture_button);
     padtest_circ(ox+345,y0+120,10,"-",   (b>>11)&1);
     XSetForeground(dpy,padtest_gc,0x909090);
-    XDrawString(dpy,padtest_win,padtest_gc,ox+10,y0+h+30,"Left: rail SL->R, SR->ZR; D-pad X/B/A/Y",42);
+    XDrawString(dpy,padtest_win,padtest_gc,ox+10,y0+h+30,"Left: rail SL->R, SR->ZR; D-pad Up/Left/Right/Down",48);
     XSetForeground(dpy,padtest_gc,0xffffff);
   } else {
     /* Right Joy-Con turned clockwise: rail on top, face buttons on the left, stick on the right. */
