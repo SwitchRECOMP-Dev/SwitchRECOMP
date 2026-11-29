@@ -15,6 +15,7 @@ volatile u32 g_capture_button=0;
 volatile u32 g_home_button=0;
 int g_no_pad2;
 static u64 g_samp;
+static u64 g_hold_type=0;
 static u32 g_style_supported=0x7F;
 static KEvent* g_style_ev[10];
 static void pad_styles_setup(void);
@@ -46,15 +47,23 @@ static void npad_setup(u8* base, int idx, u32 style, u32 devtype){
   u8 ftype= idx==8? 4 : 3; e[HO_HidNpadInternalState_applet_footer_ui_type]=ftype;   /* handheld / pro controller */
 }
 
-static void pad_state(u8* st, const PadState* p){
+static void pad_state(u8* st, const PadState* p, int left){
   memset(st,0,0x28);
+  i32 lx=p->lx, ly=p->ly, rx=p->rx, ry=p->ry;
+  /* With NpadJoyHoldType_Horizontal the SDK rotates each Joy-Con's native stick axes into the
+     player's frame. The backend already hands us player-frame axes (that is why F6 looks right),
+     so undo that rotation here or the game rotates them a second time: down became right. */
+  if(g_hold_type==1){
+    i32 t=lx; lx= left? ly : -ly; ly= left? -t : t;
+    t=rx;     rx= left? ry : -ry; ry= left? -t : t;
+  }
   u64 btn=p->buttons;
   /* sticks also set the stick-direction button bits, like hw */
-  if(p->lx<-16000) btn|=1ull<<16; if(p->ly>16000) btn|=1ull<<17; if(p->lx>16000) btn|=1ull<<18; if(p->ly<-16000) btn|=1ull<<19;
-  if(p->rx<-16000) btn|=1ull<<20; if(p->ry>16000) btn|=1ull<<21; if(p->rx>16000) btn|=1ull<<22; if(p->ry<-16000) btn|=1ull<<23;
+  if(lx<-16000) btn|=1ull<<16; if(ly>16000) btn|=1ull<<17; if(lx>16000) btn|=1ull<<18; if(ly<-16000) btn|=1ull<<19;
+  if(rx<-16000) btn|=1ull<<20; if(ry>16000) btn|=1ull<<21; if(rx>16000) btn|=1ull<<22; if(ry<-16000) btn|=1ull<<23;
   memcpy(st+HO_HidNpadCommonState_sampling_number,&g_samp,8);
   memcpy(st+HO_HidNpadCommonState_buttons,&btn,8);
-  i32 s4[4]={p->lx,p->ly,p->rx,p->ry}; memcpy(st+HO_HidNpadCommonState_analog_stick_l,s4,16);
+  i32 s4[4]={lx,ly,rx,ry}; memcpy(st+HO_HidNpadCommonState_analog_stick_l,s4,16);
 }
 
 /* HidSixAxisSensorState: delta_time, sampling_number, acceleration (g), angular velocity
@@ -78,7 +87,8 @@ void hid_update(void){
   int pad2=(g_pads_connected>>1)&1;
   if(!g_no_pad2 && pad2!=last_pad2){ last_pad2=pad2; pad_styles_setup(); LOG("hid: player 2 %s (npad No2)\n",pad2? "connected" : "disconnected"); }
   u8 st[0x28], st2[0x28];
-  pad_state(st,&g_pad[0]); pad_state(st2,&g_pad[1]);
+  pad_state(st,&g_pad[0],!!((g_pad_left>>0)&1));
+  pad_state(st2,&g_pad[1],!!((g_pad_left>>1)&1));
   u32 attr=1; memcpy(st+HO_HidNpadCommonState_attributes,&attr,4);   /* IsConnected */
   attr=pad2 && !g_no_pad2? 1:0; memcpy(st2+HO_HidNpadCommonState_attributes,&attr,4);
   /* No1 = pro / single Joy-Con, No2 = the other Joy-Con, Handheld = attached */
@@ -140,7 +150,7 @@ static int hid_applet_res(SvcObj* o, IpcCtx* c){
 
 static int hid_vibration_list(SvcObj* o, IpcCtx* c){ (void)o; (void)c; return 0; }   /* IActiveVibrationDeviceList: 0 ActivateVibrationDevice */
 
-static u64 g_hold_type=0, g_comm_mode=0, g_handheld_mode=0;
+static u64 g_comm_mode=0, g_handheld_mode=0;
 
 static int hid_disp(SvcObj* o, IpcCtx* c){
   if(c->cmd==102 || c->cmd==103 || c->cmd==104){ u64 a=0,s=0; buf_in(c,0,&a,&s);
@@ -161,7 +171,7 @@ static int hid_disp(SvcObj* o, IpcCtx* c){
       if(!g_style_ev[i]){ g_style_ev[i]=kevent_new("npad style",0); kobj_ref(&g_style_ev[i]->o); kevent_signal(g_style_ev[i]); }
       out_copy_h(c,h_new(&g_style_ev[i]->o)); return 0; }
     case 108: { u32 id=in32(c,0); u64 led= id<8? (1ull<<id) : 0; out64(c,led); return 0; }   /* GetPlayerLedPattern */
-    case 120: g_hold_type=in64(c,8); return 0;
+    case 120: g_hold_type=in64(c,8); LOG("hid: Joy-Con hold type set to %llu\n",(unsigned long long)g_hold_type); return 0;
     case 121: out64(c,g_hold_type); return 0;                                      /* GetNpadJoyHoldType */
     case 127: g_handheld_mode=in64(c,8); return 0;
     case 128: out64(c,g_handheld_mode); return 0;                                  /* GetNpadHandheldActivationMode */

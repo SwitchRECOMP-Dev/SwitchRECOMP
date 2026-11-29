@@ -179,12 +179,18 @@ static void pad_poll(int n, u64* b, i32* lx, i32* ly, i32* rx, i32* ry){
     if(lside){
       if(rb&(1ull<<0)) g_capture_button=1;
       RBIT(1,6); RBIT(2,7); RBIT(3,8); RBIT(4,9);      /* L, SL->R, ZL, SR->ZR */
+      /* SL/SR also have their own NpadButton bits. Games that ask for "SL/SR" check those,
+         not the sideways shoulder aliases, so report both the side-specific and generic bits. */
+      if(rb&(1ull<<2)) *b|=(1ull<<24)|(1ull<<26);      /* LeftSL + generic SL */
+      if(rb&(1ull<<4)) *b|=(1ull<<25)|(1ull<<27);      /* LeftSR + generic SR */
       RBIT(5,11); RBIT(6,4);                           /* -, stick click */
       RBIT(7,2); RBIT(8,1); RBIT(9,0); RBIT(10,3);     /* Up->X, Down->B, Left->A, Right->Y */
     } else {
       if(rb&(1ull<<9)) g_home_button=1;
       RBIT(0,1); RBIT(1,0); RBIT(2,2); RBIT(3,3);      /* B, A, X, Y */
       RBIT(4,6); RBIT(5,7); RBIT(6,8); RBIT(7,9);      /* SL->L, R, SR->ZL, ZR */
+      if(rb&(1ull<<4)) *b|=(1ull<<24)|(1ull<<26);      /* RightSL + generic SL */
+      if(rb&(1ull<<6)) *b|=(1ull<<25)|(1ull<<27);      /* RightSR + generic SR */
       RBIT(8,10); RBIT(10,5);                          /* +, stick click */
     }
 #undef RBIT
@@ -219,6 +225,10 @@ static void pad_poll(int n, u64* b, i32* lx, i32* ly, i32* rx, i32* ry){
             g_pad[n].gyro[0],g_pad[n].gyro[1],g_pad[n].gyro[2],
             g_pad[n].accel[0],g_pad[n].accel[1],g_pad[n].accel[2]); } }
   }
+  if(padtest_on){ static u64 hlast[2]; static int hseen[2];
+    if(!hseen[n] || *b!=hlast[n]){ hseen[n]=1; hlast[n]=*b;
+      LOG("hid: pad%d buttons=%016llx SL=%d SR=%d\n",n+1,(unsigned long long)*b,
+          !!(*b&((1ull<<24)|(1ull<<26))),!!(*b&((1ull<<25)|(1ull<<27)))); } }
   /* battery level for the F6 indicator: SDL levels -1 unknown, 0 empty, 1 low, 2 medium, 3 full, 4 wired */
   g_pad[n].battery=-1;
   if(sdl.PowerLevel){ void* jj=joy? joy : (sdl.GetJoystick? sdl.GetJoystick(g):NULL);
@@ -240,7 +250,8 @@ static void pad_poll(int n, u64* b, i32* lx, i32* ly, i32* rx, i32* ry){
 
 /* F9: show exactly what SDL reports and what the Switch HID state we send looks like */
 static void pad_test_dump(void){
-  static const char* bn[]={"A","B","X","Y","Left","Right","Up","Down","ZL","ZR","L","R","+","-","LS","RS"};
+  static const char* bn[]={"A","B","X","Y","StickL","StickR","L","R","ZL","ZR","+","-","Left","Up","Right","Down"};
+  static const char* sn[]={"LeftSL","LeftSR","RightSL","RightSR"};
   char t[4096]; size_t n=0;
 #define P(...) do{ int k=snprintf(t+n,sizeof t-n,__VA_ARGS__); if(k>0 && (size_t)k<sizeof t-n) n+=(size_t)k; }while(0)
   P("Joy-Con raw report (F9)\n\n");
@@ -255,6 +266,7 @@ static void pad_test_dump(void){
     P("  Switch: buttons=%016llx  L=(%d,%d) R=(%d,%d)\n  pressed:",
       (unsigned long long)g_pad[i].buttons,g_pad[i].lx,g_pad[i].ly,g_pad[i].rx,g_pad[i].ry);
     int any=0; for(int b=0;b<16;b++) if((g_pad[i].buttons>>b)&1){ P(" %s",bn[b]); any=1; }
+    for(int b=24;b<28;b++) if((g_pad[i].buttons>>b)&1){ P(" %s",sn[b-24]); any=1; }
     if(!any) P(" -");
     P("\n  IMU: accel=%0.3f,%0.3f,%0.3f g  gyro=%0.3f,%0.3f,%0.3f rad/s  angle=%0.3f,%0.3f,%0.3f rad\n",
       g_pad[i].accel[0],g_pad[i].accel[1],g_pad[i].accel[2],
