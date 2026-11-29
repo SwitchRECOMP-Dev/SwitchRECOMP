@@ -15,6 +15,8 @@
 #include <dlfcn.h>
 #include <dirent.h>
 #include <time.h>
+#include <zlib.h>
+#include "f6_joycon_images.h"
 
 static Display* dpy; static Window win; static Atom wm_delete, a_state, a_fs; static Cursor g_blank;
 static volatile int g_ww=1280, g_wh=720; static int g_fullscreen=0, g_want_fs=1;
@@ -53,6 +55,7 @@ static struct {
 
 static SDLGC* g_pad_gc[2]; static int g_pad_idx[2]={-1,-1}; static int g_pad_joycon[2]; static u64 g_pad_scan[2];
 static Window padtest_win; static GC padtest_gc; static Font padtest_font; static int padtest_on;
+static XImage* f6_jc_img[2];
 
 static void sdl_load(void){
   void* h=dlopen("libSDL2-2.0.so.0",RTLD_NOW|RTLD_LOCAL); if(!h) h=dlopen("libSDL2.so",RTLD_NOW|RTLD_LOCAL);
@@ -286,31 +289,151 @@ static void pad_test_dump(void){
   plat_message(t,0,0);
 }
 
-/* F6 test window: two Joy-Con drawn sideways, as games that use one Joy-Con per player hold them.
-   A circle lights when the matching HID bit is set; labels are the physical buttons and the
-   shoulder/D-pad function they get in that sideways grip. */
-static void padtest_circ(int x, int y, int r, const char* label, int on){
-  XSetForeground(dpy,padtest_gc,on? 0x00ff00 : 0x454545);
-  XFillArc(dpy,padtest_win,padtest_gc,x-r,y-r,2*r,2*r,0,360*64);
-  XSetForeground(dpy,padtest_gc,0xffffff);
-  if(label){
-    int w=strlen(label)*6; /* fixed font: 6 px per glyph */
-    XDrawString(dpy,padtest_win,padtest_gc,x-w/2,y+r+12,label,strlen(label));
+/* The two F6 Joy-Con pictures are cropped from Nintendo_Switch_Joy-Con_illustration.svg
+   (public domain) and compiled into the runtime as PNGs. A small decoder keeps the test
+   window self-contained; only 8-bit non-interlaced RGB PNGs are needed. */
+static u32 f6_be32(const unsigned char* p){ return ((u32)p[0]<<24)|((u32)p[1]<<16)|((u32)p[2]<<8)|p[3]; }
+
+static int f6_paeth(int a, int b, int c){
+  int p=a+b-c, pa=p>a? p-a : a-p, pb=p>b? p-b : b-p, pc=p>c? p-c : c-p;
+  return pa<=pb && pa<=pc? a : pb<=pc? b : c;
+}
+
+static unsigned char* f6_png_decode(const unsigned char* png, u32 len, int* ow, int* oh){
+  if(len<33 || memcmp(png,"\x89PNG\r\n\x1a\n",8)) return NULL;
+  u32 off=8, iw=0, ih=0; int depth=0, ctype=0, interlace=0, idat_cap=len, idat_len=0;
+  unsigned char* idat=malloc(idat_cap);
+  if(!idat) return NULL;
+  while(off+12<=len){
+    u32 n=f6_be32(png+off); const unsigned char* type=png+off+4; const unsigned char* data=png+off+8;
+    if(n>len-off-12) break;
+    if(!memcmp(type,"IHDR",4) && n==13){
+      iw=f6_be32(data); ih=f6_be32(data+4); depth=data[8]; ctype=data[9]; interlace=data[12];
+    } else if(!memcmp(type,"IDAT",4)){
+      memcpy(idat+idat_len,data,n); idat_len+=n;
+    } else if(!memcmp(type,"IEND",4)) break;
+    off+=12+n;
   }
+  if(!iw || !ih || depth!=8 || ctype!=2 || interlace || !idat_len){ free(idat); return NULL; }
+  size_t stride=(size_t)iw*3, raw_len=(stride+1)*ih;
+  unsigned char* raw=malloc(raw_len); uLongf got=(uLongf)raw_len;
+  int ok=raw && uncompress(raw,&got,idat,idat_len)==Z_OK && got==raw_len;
+  free(idat);
+  if(!ok){ free(raw); return NULL; }
+  unsigned char* rgb=malloc(stride*ih);
+  if(!rgb){ free(raw); return NULL; }
+  for(u32 y=0;y<ih;y++){
+    const unsigned char* src=raw+(size_t)y*(stride+1);
+    unsigned char* row=rgb+(size_t)y*stride;
+    const unsigned char* prev= y? rgb+(size_t)(y-1)*stride : NULL;
+    int ft=src[0]; src++;
+    for(size_t x=0;x<stride;x++){
+      int a= x>=3? row[x-3] : 0, b= prev? prev[x] : 0, c= (prev && x>=3)? prev[x-3] : 0, v=src[x];
+      if(ft==1) v+=a; else if(ft==2) v+=b; else if(ft==3) v+=(a+b)>>1; else if(ft==4) v+=f6_paeth(a,b,c);
+      else if(ft!=0){ free(raw); free(rgb); return NULL; }
+      row[x]=(unsigned char)v;
+    }
+  }
+  free(raw); *ow=(int)iw; *oh=(int)ih; return rgb;
+}
+
+static XImage* f6_img_make(const unsigned char* png, u32 len, const char* name){
+  int w=0,h=0; unsigned char* rgb=f6_png_decode(png,len,&w,&h);
+  if(!rgb){ LOG("F6: %s decode failed\n",name); return NULL; }
+  int scr=DefaultScreen(dpy), depth=DefaultDepth(dpy,scr);
+  XVisualInfo vi;
+  if(depth<24 || !XMatchVisualInfo(dpy,scr,depth,TrueColor,&vi)){
+    LOG("F6: %s needs a 24-bit TrueColor visual (depth %d)\n",name,depth); free(rgb); return NULL; }
+  int rs=0,gs=0,bs=0; unsigned long m;
+  for(m=vi.red_mask;   m && !(m&1); m>>=1) rs++;
+  for(m=vi.green_mask; m && !(m&1); m>>=1) gs++;
+  for(m=vi.blue_mask;  m && !(m&1); m>>=1) bs++;
+  size_t np=(size_t)w*h; char* data=malloc(np*4);
+  if(!data){ free(rgb); return NULL; }
+  for(size_t i=0;i<np;i++){
+    u32 v=((u32)rgb[i*3]<<rs)|((u32)rgb[i*3+1]<<gs)|((u32)rgb[i*3+2]<<bs);
+    memcpy(data+i*4,&v,4);
+  }
+  XImage* img=XCreateImage(dpy,vi.visual,depth,ZPixmap,0,data,w,h,32,0);
+  if(!img) free(data);
+  free(rgb);
+  if(img) LOG("F6: %s %dx%d loaded\n",name,w,h);
+  return img;
+}
+
+static void f6_jc_load(void){
+  if(f6_jc_img[0] && f6_jc_img[1]) return;
+  if(!f6_jc_img[0]) f6_jc_img[0]=f6_img_make(f6_joycon_left_png, F6_JOYCON_LEFT_PNG_LEN,  "left Joy-Con");
+  if(!f6_jc_img[1]) f6_jc_img[1]=f6_img_make(f6_joycon_right_png,F6_JOYCON_RIGHT_PNG_LEN, "right Joy-Con");
+}
+
+/* F6 uses the two Joy-Con front views from the illustration as the panel background.
+   The image source is not rotated; a pressed button gets a bright glow on the drawn
+   button. Coordinates are relative to the 380x150 panel, measured after scaling. */
+typedef struct { int x, y; u64 mask; const char* label; } F6Hot;
+
+/* Buttons visible on the un-rotated source crop. The centres below were measured
+   on the generated 380x150 images after scaling/centering the SVG crop; the image
+   itself is not rotated. L/R/ZL/ZR are on the far side of the shell, so they keep
+   their small indicator circles above the picture. */
+static const F6Hot f6_hot_left[]={
+  {188,40,  1ull<<4,  "stick"},
+  {188,70,  1ull<<13, "Up"},
+  {199,81,  1ull<<14, "Right"},
+  {188,92,  1ull<<15, "Down"},
+  {177,81,  1ull<<12, "Left"},
+  {203,16,  1ull<<11, "-"},
+  {196,109, 0,        "Capture"},
+};
+static const F6Hot f6_hot_right[]={
+  {190,27,  1ull<<2,  "X"},
+  {179,39,  1ull<<3,  "Y"},
+  {201,38,  1ull<<0,  "A"},
+  {190,49,  1ull<<1,  "B"},
+  {190,79,  1ull<<5,  "stick"},
+  {175,16,  1ull<<10, "+"},
+  {182,107, 0,        "Home"},
+};
+
+static void padtest_glow(int ox, int y0, const F6Hot* h){
+  int x=ox+h->x, y=y0+h->y;
+  XSetForeground(dpy,padtest_gc,0x00ff00); XFillArc(dpy,padtest_win,padtest_gc,x-13,y-13,26,26,0,360*64);
+  XSetForeground(dpy,padtest_gc,0xffff00); XFillArc(dpy,padtest_win,padtest_gc,x-9,y-9,18,18,0,360*64);
+  XSetForeground(dpy,padtest_gc,0xffffff); XDrawArc(dpy,padtest_win,padtest_gc,x-5,y-5,10,10,0,360*64);
+  XDrawString(dpy,padtest_win,padtest_gc,x+14,y+4,h->label,strlen(h->label));
+}
+
+static void padtest_shoulder(int x, int y, const char* label, int on){
+  XSetForeground(dpy,padtest_gc,on? 0x00ff00 : 0x454545);
+  XFillArc(dpy,padtest_win,padtest_gc,x-4,y-4,8,8,0,360*64);
+  XSetForeground(dpy,padtest_gc,0xffffff);
+  XDrawString(dpy,padtest_win,padtest_gc,x+6,y+4,label,strlen(label));
+}
+
+static void padtest_rail_led(int x, int y, int on){
+  XSetForeground(dpy,padtest_gc,on? 0x00ff00 : 0x454545);
+  XFillRectangle(dpy,padtest_win,padtest_gc,x,y,4,14);
+  XSetForeground(dpy,padtest_gc,0xffffff);
+  XDrawRectangle(dpy,padtest_win,padtest_gc,x,y,4,14);
 }
 
 static void padtest_panel(int ox, int side, int pad){
   u64 b= g_pad[pad].buttons;
   const int y0=120, w=380, h=150;
-  XSetForeground(dpy,padtest_gc,0x2c3440); XFillRectangle(dpy,padtest_win,padtest_gc,ox,y0,w,h);
+  XImage* img=f6_jc_img[side? 0:1];
+  if(img) XPutImage(dpy,padtest_win,padtest_gc,img,0,0,ox,y0,w,h);
+  else { XSetForeground(dpy,padtest_gc,0x2c3440); XFillRectangle(dpy,padtest_win,padtest_gc,ox,y0,w,h); }
   XSetForeground(dpy,padtest_gc,0x808080); XDrawRectangle(dpy,padtest_win,padtest_gc,ox,y0,w,h);
   XSetForeground(dpy,padtest_gc,0xffffff);
   XDrawString(dpy,padtest_win,padtest_gc,ox+10,100,side? "Joy-Con (L) - sideways" : "Joy-Con (R) - sideways",23);
-  XDrawString(dpy,padtest_win,padtest_gc,ox+10,y0+h+55,pad>=0? (g_pad_gc[pad]? "connected" : "disconnected") : "no pad",pad>=0? 9:6);
+  int connected= pad>=0 && pad<2 && (g_pad_gc[pad] || (g_pads_connected&(1u<<pad)));
+  XDrawString(dpy,padtest_win,padtest_gc,ox+10,y0+h+55,pad>=0? (connected? "connected" : "disconnected") : "no pad",pad>=0? 9:6);
   /* the Switch controller-test screen lights the player LED of the Joy-Con under test */
-  for(int i=0;i<4;i++){ XSetForeground(dpy,padtest_gc, i==pad? 0x00ff00 : 0x454545);
-    XFillArc(dpy,padtest_win,padtest_gc,ox+205+i*14-4,84,8,8,0,360*64); }
-  XSetForeground(dpy,padtest_gc,0xffffff); XDrawString(dpy,padtest_win,padtest_gc,ox+265,92,"TEST",4);
+  for(int i=0;i<4;i++){ XSetForeground(dpy,padtest_gc, i==pad? 0x00ff00 : 0x303030);
+    XFillRectangle(dpy,padtest_win,padtest_gc,ox+205+i*16,82,10,5);
+    XSetForeground(dpy,padtest_gc, i==pad? 0x00ff00 : 0x606060);
+    XDrawRectangle(dpy,padtest_win,padtest_gc,ox+205+i*16,82,10,5); }
+  XSetForeground(dpy,padtest_gc,0xffffff); XDrawString(dpy,padtest_win,padtest_gc,ox+275,88,"LED",3);
   /* battery: SDL only exposes five coarse levels, so draw a four-segment gauge + the state */
   int bat=g_pad[pad].battery, seg= bat>=100? 4 : bat>=80? 3 : bat>=50? 2 : bat>=20? 1 : 0;
   const char* bl = bat<0? "BAT ?" : bat==101? "BAT USB" : bat>=100? "BAT FULL" : bat>=80? "BAT HIGH" : bat>=50? "BAT MID" : bat>=20? "BAT LOW" : "BAT EMPTY";
@@ -324,56 +447,63 @@ static void padtest_panel(int ox, int side, int pad){
   if(dx>7)dx=7; if(dx<-7)dx=-7; if(dy>7)dy=7; if(dy<-7)dy=-7;
   XSetForeground(dpy,padtest_gc,0xffff00); XFillArc(dpy,padtest_win,padtest_gc,ox+8+dx,78+dy,5,5,0,360*64);
   XSetForeground(dpy,padtest_gc,0xffffff); XDrawString(dpy,padtest_win,padtest_gc,ox+24,86,"IMU",3);
+  /* Top-edge shoulders: L/ZL on the left Joy-Con, R/ZR on the right one. */
   if(side){
-    /* Left Joy-Con turned counter-clockwise: rail on top, stick on the left, D-pad on the right. */
-    padtest_circ(ox+140,y0-8,10,"SL/R", (b>>7)&1);
-    padtest_circ(ox+215,y0-8,10,"SR/ZR",(b>>9)&1);
-    padtest_circ(ox+22,y0+35,11,"L",    (b>>6)&1);
-    padtest_circ(ox+22,y0+110,11,"ZL",  (b>>8)&1);
-    /* The left Joy-Con has D-pad buttons, not face buttons. Display them by their real
-       names; the SDK converts them to face buttons by position for horizontal hold. */
-    padtest_circ(ox+245,y0+35,11,"Up",   (b>>13)&1);
-    padtest_circ(ox+215,y0+75,11,"Left", (b>>12)&1);
-    padtest_circ(ox+275,y0+75,11,"Right",(b>>14)&1);
-    padtest_circ(ox+245,y0+115,11,"Down",(b>>15)&1);
-    padtest_circ(ox+345,y0+35,10,"Capture",g_capture_button);
-    padtest_circ(ox+345,y0+120,10,"-",   (b>>11)&1);
-    XSetForeground(dpy,padtest_gc,0x909090);
-    XDrawString(dpy,padtest_win,padtest_gc,ox+10,y0+h+30,"Left: rail SL->R, SR->ZR; D-pad Up/Left/Right/Down",48);
-    XSetForeground(dpy,padtest_gc,0xffffff);
+    padtest_shoulder(ox+25,y0+35,   "L",  (b>>6)&1);
+    padtest_shoulder(ox+25,y0+115,  "ZL", (b>>8)&1);
   } else {
-    /* Right Joy-Con turned clockwise: rail on top, face buttons on the left, stick on the right. */
-    padtest_circ(ox+140,y0-8,10,"SL/L", (b>>6)&1);
-    padtest_circ(ox+215,y0-8,10,"SR/ZL",(b>>8)&1);
-    padtest_circ(ox+355,y0+35,11,"R",   (b>>7)&1);
-    padtest_circ(ox+355,y0+115,11,"ZR", (b>>9)&1);
-    padtest_circ(ox+150,y0+35,11,"Y",   (b>>3)&1);
-    padtest_circ(ox+120,y0+80,11,"B",   (b>>1)&1);
-    padtest_circ(ox+180,y0+80,11,"X",   (b>>2)&1);
-    padtest_circ(ox+150,y0+120,11,"A",  (b>>0)&1);
-    padtest_circ(ox+45,y0+35,10,"Home",g_home_button);
-    padtest_circ(ox+45,y0+120,10,"+",  (b>>10)&1);
-    XSetForeground(dpy,padtest_gc,0x909090);
-    XDrawString(dpy,padtest_win,padtest_gc,ox+10,y0+h+30,"Right: rail SL->L, SR->ZL",26);
-    XSetForeground(dpy,padtest_gc,0xffffff);
+    padtest_shoulder(ox+355,y0+35,  "R",  (b>>7)&1);
+    padtest_shoulder(ox+355,y0+115, "ZR", (b>>9)&1);
   }
+  /* Rail SL/SR LEDs on both Joy-Cons, mirrored on the blue (L) shell.
+     Either side-specific or generic SL/SR NpadButton bit lights them. */
+  int sl=((b>>24)&1)||((b>>26)&1), sr=((b>>25)&1)||((b>>27)&1);
+  if(side){
+    padtest_rail_led(ox+214,y0+31,sl); /* SL, upper right rail */
+    padtest_rail_led(ox+216,y0+95,sr); /* SR, lower right rail */
+  } else {
+    padtest_rail_led(ox+162,y0+31,sr); /* SR, upper left rail */
+    padtest_rail_led(ox+160,y0+95,sl); /* SL, lower left rail */
+  }
+  const F6Hot* hot=side? f6_hot_left : f6_hot_right;
+  size_t nh=side? sizeof f6_hot_left/sizeof f6_hot_left[0] : sizeof f6_hot_right/sizeof f6_hot_right[0];
+  for(size_t i=0;i<nh;i++) if(b&hot[i].mask) padtest_glow(ox,y0,&hot[i]);
+  if(side && g_capture_button){ F6Hot c={196,109,0,"Capture"}; padtest_glow(ox,y0,&c); }
+  if(!side && g_home_button){ F6Hot hm={182,107,0,"Home"}; padtest_glow(ox,y0,&hm); }
+  /* Live stick dot on top of the drawn stick; click glow is handled as a hotspot. */
   int sx=side? g_pad[pad].lx : g_pad[pad].rx, sy=side? g_pad[pad].ly : g_pad[pad].ry;
-  int cx=ox+(side? 100:280), cy=y0+75;
-  XSetForeground(dpy,padtest_gc,0x606060); XFillArc(dpy,padtest_win,padtest_gc,cx-28,cy-28,56,56,0,360*64);
-  XSetForeground(dpy,padtest_gc,0xffff00); XFillArc(dpy,padtest_win,padtest_gc,cx+sx/1800-6,cy-sy/1800-6,12,12,0,360*64);
+  int cx=ox+(side? 188:190), cy=y0+(side? 40:79);
+  /* F6 shows the vertical, un-rotated Joy-Con image. On the left Joy-Con the
+     live axes came out inverted on both directions, so flip both for display. */
+  int sdx= side? sy : -sy;
+  int sdy= side? -sx : sx;
+  XSetForeground(dpy,padtest_gc,0x808080); XDrawArc(dpy,padtest_win,padtest_gc,cx-10,cy-10,20,20,0,360*64);
+  XSetForeground(dpy,padtest_gc,0xffff00); XFillArc(dpy,padtest_win,padtest_gc,cx+sdx/2400-3,cy-sdy/2400-3,6,6,0,360*64);
+  XSetForeground(dpy,padtest_gc,0x909090);
+  XDrawString(dpy,padtest_win,padtest_gc,ox+10,y0+h+30,"Pressed buttons glow on the Joy-Con picture",43);
+  XSetForeground(dpy,padtest_gc,0xffffff);
   char imu[180];
   snprintf(imu,sizeof imu,"IMU gyro %+0.2f,%+0.2f,%+0.2f rad/s  accel %+0.2f,%+0.2f,%+0.2f g",
            g_pad[pad].gyro[0],g_pad[pad].gyro[1],g_pad[pad].gyro[2],
            g_pad[pad].accel[0],g_pad[pad].accel[1],g_pad[pad].accel[2]);
-  XSetForeground(dpy,padtest_gc,0xffffff); XDrawString(dpy,padtest_win,padtest_gc,ox+10,y0+h+75,imu,strlen(imu));
+  XDrawString(dpy,padtest_win,padtest_gc,ox+10,y0+h+75,imu,strlen(imu));
 }
 
 static void padtest_draw(void){
   if(!padtest_on || !padtest_win) return;
   XSetForeground(dpy,padtest_gc,0x141414); XFillRectangle(dpy,padtest_win,padtest_gc,0,0,900,480);
-  int p0=((g_pad_left>>0)&1)? 0:1, p1=((g_pad_left>>1)&1)? 0:1;
-  padtest_panel(30,1,p0);
-  padtest_panel(450,0,p1);
+  /* Map each panel to a pad of the matching side. A missing side points at the
+     unused pad index so it reads "disconnected" instead of stealing the other pad. */
+  int pL=-1, pR=-1;
+  for(int n=0;n<2;n++){
+    if(!(g_pad_gc[n] || (g_pads_connected&(1u<<n)))) continue;
+    if((g_pad_left>>n)&1){ if(pL<0) pL=n; }
+    else { if(pR<0) pR=n; }
+  }
+  if(pL<0) pL=(pR==0)? 1:0;
+  if(pR<0) pR=(pL==0)? 1:0;
+  padtest_panel(30,1,pL);
+  padtest_panel(450,0,pR);
   XSetForeground(dpy,padtest_gc,0x00ff00); XDrawString(dpy,padtest_win,padtest_gc,400,455,"F6 = close",10);
   XFlush(dpy);
 }
@@ -388,6 +518,7 @@ static void padtest_toggle(void){
       XStoreName(dpy,padtest_win,"SwitchRecomp - Joy-Con test (F6)");
       padtest_gc=XCreateGC(dpy,padtest_win,0,NULL);
       padtest_font=XLoadFont(dpy,"fixed"); if(padtest_font) XSetFont(dpy,padtest_gc,padtest_font);
+      f6_jc_load();
     }
     XMapRaised(dpy,padtest_win); padtest_on=1; LOG("Joy-Con test opened (F6 closes it, F9 dumps the raw report)\n");
   } else { XUnmapWindow(dpy,padtest_win); padtest_on=0; LOG("Joy-Con test closed\n"); }
