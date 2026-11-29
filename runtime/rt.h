@@ -317,7 +317,12 @@ int  romfs_read(u64 off, void* dst, u64 size);
 /* ======================================================= frontend and input */
 typedef struct { u64 buttons; i32 lx, ly, rx, ry; int touch, tx, ty; } PadState;
 
-extern PadState g_pad;
+extern PadState g_pad[2];
+extern volatile u32 g_pads_connected;   /* bit 0: player 1 (always), bit 1: second controller */
+extern volatile u32 g_pad_left;         /* bit n: pad n is a left Joy-Con, for JoyLeft/JoyRight style */
+extern volatile u32 g_capture_button;   /* Capture / Home are system buttons, not npad buttons */
+extern volatile u32 g_home_button;
+extern int g_no_pad2;
 extern volatile int g_quit;
 void video_init(const char* title);
 void video_present_rgba(const u32* px, int w, int h, int stride);   /* final RGBA8 image */

@@ -34,7 +34,8 @@ void video_present_rgba(const u32* px, int w, int h, int stride){
 
 void video_poll(void){
   u64 el=(plat_ns()-g_start)/1000000ull;
-  g_pad.buttons= (g_buttons && el>=g_buttons_at && el<g_buttons_at+300)? g_buttons : 0;
+  g_pad[0].buttons= (g_buttons && el>=g_buttons_at && el<g_buttons_at+300)? g_buttons : 0;
+  memset(&g_pad[1],0,sizeof g_pad[1]); g_pads_connected=1;
 }
 
 void frontend_frame(void){

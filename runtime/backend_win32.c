@@ -386,8 +386,9 @@ static i32 dz(i32 v){ return (v>-7000 && v<7000)? 0 : v; }
 
 void video_poll(void){
   int focused=GetForegroundWindow()==g_hwnd && !g_controls_open;
-  u64 k=focused?keys_held:0, b=k&0xFFFFull;
+  u64 k=focused?keys_held:0, b=k&0xFFFFull, b2=0;
   i32 lx=axis(k,40,42), ly=axis(k,43,41), rx=axis(k,44,46), ry=axis(k,47,45);
+  i32 lx2=0, ly2=0, rx2=0, ry2=0;
   if(g_mouse_mode){
     u64 now=plat_ns(); u64 elapsed=now-g_mouse_time;
     if(!focused){ g_mouse_rx=g_mouse_ry=0; g_mouse_time=now; }
@@ -401,24 +402,34 @@ void video_poll(void){
     }
     rx=(g_mouse_invert&1)?-g_mouse_rx:g_mouse_rx; ry=(g_mouse_invert&2)?-g_mouse_ry:g_mouse_ry;
   }
+  g_pads_connected&=~2u;
   if(xget && focused){
-    for(DWORD i=0;i<4;i++){ XST s; if(xget(i,&s)) continue; XGP* g=&s.Gamepad; WORD x=g->wButtons;
+    int maxpad=g_no_pad2? 1:2, slot=0;
+    for(DWORD i=0;i<4 && slot<maxpad;i++){ XST s; if(xget(i,&s)) continue; XGP* g=&s.Gamepad; WORD x=g->wButtons;
+      u64 pb=0;
       /* map by position like a Switch pad: A right (xbox B), B bottom (xbox A), X top, Y left */
-      if(x&0x2000) b|=1<<0; if(x&0x1000) b|=1<<1; if(x&0x8000) b|=1<<2; if(x&0x4000) b|=1<<3;
-      if(x&0x0040) b|=1<<4; if(x&0x0080) b|=1<<5; if(x&0x0100) b|=1<<6; if(x&0x0200) b|=1<<7;
-      if(g->bLeftTrigger>60) b|=1<<8; if(g->bRightTrigger>60) b|=1<<9;
-      if(x&0x0010) b|=1<<10; if(x&0x0020) b|=1<<11;
-      if(x&0x0004) b|=1<<12; if(x&0x0001) b|=1<<13; if(x&0x0008) b|=1<<14; if(x&0x0002) b|=1<<15;
-      if(!lx&&!ly){ lx=dz(g->sThumbLX); ly=dz(g->sThumbLY); } if(!rx&&!ry){ rx=dz(g->sThumbRX); ry=dz(g->sThumbRY); }
-      break; }
+      if(x&0x2000) pb|=1<<0; if(x&0x1000) pb|=1<<1; if(x&0x8000) pb|=1<<2; if(x&0x4000) pb|=1<<3;
+      if(x&0x0040) pb|=1<<4; if(x&0x0080) pb|=1<<5; if(x&0x0100) pb|=1<<6; if(x&0x0200) pb|=1<<7;
+      if(g->bLeftTrigger>60) pb|=1<<8; if(g->bRightTrigger>60) pb|=1<<9;
+      if(x&0x0010) pb|=1<<10; if(x&0x0020) pb|=1<<11;
+      if(x&0x0004) pb|=1<<12; if(x&0x0001) pb|=1<<13; if(x&0x0008) pb|=1<<14; if(x&0x0002) pb|=1<<15;
+      i32 plx=dz(g->sThumbLX), ply=dz(g->sThumbLY), prx=dz(g->sThumbRX), pry=dz(g->sThumbRY);
+      if(!slot){ b|=pb; if(!lx&&!ly){ lx=plx; ly=ply; } if(!rx&&!ry){ rx=prx; ry=pry; } }
+      else { b2=pb; lx2=plx; ly2=ply; rx2=prx; ry2=pry; }
+      g_pads_connected |= slot? 2u:1u;
+      slot++;
+    }
   }
   /* stick-as-button bits 16..23 */
   if(lx<-16000) b|=1ull<<16; if(ly>16000) b|=1ull<<17; if(lx>16000) b|=1ull<<18; if(ly<-16000) b|=1ull<<19;
   if(rx<-16000) b|=1ull<<20; if(ry>16000) b|=1ull<<21; if(rx>16000) b|=1ull<<22; if(ry<-16000) b|=1ull<<23;
+  if(lx2<-16000) b2|=1ull<<16; if(ly2>16000) b2|=1ull<<17; if(lx2>16000) b2|=1ull<<18; if(ly2<-16000) b2|=1ull<<19;
+  if(rx2<-16000) b2|=1ull<<20; if(ry2>16000) b2|=1ull<<21; if(rx2>16000) b2|=1ull<<22; if(ry2<-16000) b2|=1ull<<23;
   if(g_script[0]){ /* test input like the X11 backend: "ms:hex,ms:hex,..." holds those buttons for 300 ms */
     u64 el=(plat_ns()-g_start)/1000000ull; const char* p=g_script;
     while(*p){ u64 t=strtoull(p,(char**)&p,10); if(*p!=':') break; p++; u64 m=strtoull(p,(char**)&p,16); if(el>=t && el<t+300) b|=m; if(*p==',') p++; } }
-  g_pad.buttons=b; g_pad.lx=lx; g_pad.ly=ly; g_pad.rx=rx; g_pad.ry=ry;
+  g_pad[0].buttons=b; g_pad[0].lx=lx; g_pad[0].ly=ly; g_pad[0].rx=rx; g_pad[0].ry=ry;
+  g_pad[1].buttons=b2; g_pad[1].lx=lx2; g_pad[1].ly=ly2; g_pad[1].rx=rx2; g_pad[1].ry=ry2;
 }
 
 void frontend_frame(void){

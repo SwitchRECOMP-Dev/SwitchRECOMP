@@ -37,22 +37,31 @@ int video_has_gl(void){ return 1; }
 
 /* ---------------------------------------------------------------- SDL2 game controllers, loaded dynamically */
 typedef void SDLGC;
+typedef struct { int bindType; union { int button; int axis; struct { int axis, invert; } hat; } value; } SWRBind;
 static struct {
   int (*Init)(u32); int (*SetHint)(const char*, const char*); int (*NumJoysticks)(void); int (*IsGameController)(int);
-  SDLGC* (*Open)(int); int (*Attached)(SDLGC*); void (*Close)(SDLGC*); void (*Update)(void);
+  SDLGC* (*Open)(int); int (*Attached)(SDLGC*); void (*Close)(SDLGC*); void (*Update)(void); void (*PumpEvents)(void);
   u8 (*Button)(SDLGC*, int); i16 (*Axis)(SDLGC*, int); const char* (*Name)(SDLGC*);
+  void* (*GetJoystick)(SDLGC*); u8 (*JoyButton)(void*, int); u8 (*Hat)(void*, int); i16 (*JoyAxis)(void*, int);
+  SWRBind (*GetBind)(SDLGC*, int);
+  int (*NumButtons)(void*); int (*NumAxes)(void*); int (*NumHats)(void*); const char* (*Mapping)(SDLGC*);
 } sdl;
 
-static SDLGC* g_pad_gc; static u64 g_pad_scan;
+static SDLGC* g_pad_gc[2]; static int g_pad_idx[2]={-1,-1}; static int g_pad_joycon[2]; static u64 g_pad_scan[2];
+static Window padtest_win; static GC padtest_gc; static Font padtest_font; static int padtest_on;
 
 static void sdl_load(void){
   void* h=dlopen("libSDL2-2.0.so.0",RTLD_NOW|RTLD_LOCAL); if(!h) h=dlopen("libSDL2.so",RTLD_NOW|RTLD_LOCAL);
   if(!h){ LOG("controllers: SDL2 not found (install libsdl2), keyboard only\n"); return; }
   void** f[]={(void**)&sdl.Init,(void**)&sdl.SetHint,(void**)&sdl.NumJoysticks,(void**)&sdl.IsGameController,(void**)&sdl.Open,(void**)&sdl.Attached,
-              (void**)&sdl.Close,(void**)&sdl.Update,(void**)&sdl.Button,(void**)&sdl.Axis,(void**)&sdl.Name};
+              (void**)&sdl.Close,(void**)&sdl.Update,(void**)&sdl.Button,(void**)&sdl.Axis,(void**)&sdl.Name,
+              (void**)&sdl.GetJoystick,(void**)&sdl.JoyButton,(void**)&sdl.Hat,(void**)&sdl.JoyAxis,(void**)&sdl.GetBind,
+              (void**)&sdl.NumButtons,(void**)&sdl.NumAxes,(void**)&sdl.NumHats,(void**)&sdl.Mapping,(void**)&sdl.PumpEvents};
   const char* n[]={"SDL_Init","SDL_SetHint","SDL_NumJoysticks","SDL_IsGameController","SDL_GameControllerOpen","SDL_GameControllerGetAttached",
-                   "SDL_GameControllerClose","SDL_GameControllerUpdate","SDL_GameControllerGetButton","SDL_GameControllerGetAxis","SDL_GameControllerName"};
-  for(int i=0;i<11;i++){ *f[i]=dlsym(h,n[i]); if(!*f[i]){ memset(&sdl,0,sizeof sdl); return; } }
+                   "SDL_GameControllerClose","SDL_GameControllerUpdate","SDL_GameControllerGetButton","SDL_GameControllerGetAxis","SDL_GameControllerName",
+                   "SDL_GameControllerGetJoystick","SDL_JoystickGetButton","SDL_JoystickGetHat","SDL_JoystickGetAxis","SDL_GameControllerGetBindForButton",
+                   "SDL_JoystickNumButtons","SDL_JoystickNumAxes","SDL_JoystickNumHats","SDL_GameControllerMapping","SDL_PumpEvents"};
+  for(int i=0;i<21;i++){ *f[i]=dlsym(h,n[i]); if(!*f[i]){ memset(&sdl,0,sizeof sdl); return; } }
   /* buttons by position like on windows, also for nintendo controllers that SDL would map by label */
   sdl.SetHint("SDL_GAMECONTROLLER_USE_BUTTON_LABELS","0");
   sdl.SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS","1");
@@ -61,23 +70,193 @@ static void sdl_load(void){
 
 static i32 dz(i32 v){ return (v>-7000 && v<7000)? 0 : v; }
 
-static void pad_poll(u64* b, i32* lx, i32* ly, i32* rx, i32* ry){
-  if(!sdl.Init) return;
-  sdl.Update();
-  if(g_pad_gc && !sdl.Attached(g_pad_gc)){ sdl.Close(g_pad_gc); g_pad_gc=NULL; LOG("controllers: disconnected\n"); }
-  if(!g_pad_gc){ u64 now=plat_ns(); if(now-g_pad_scan<1000000000ull) return; g_pad_scan=now;
-    for(int i=0;i<sdl.NumJoysticks() && !g_pad_gc;i++) if(sdl.IsGameController(i)) g_pad_gc=sdl.Open(i);
-    if(!g_pad_gc) return;
-    LOG("controllers: %s\n",sdl.Name(g_pad_gc)? sdl.Name(g_pad_gc) : "connected"); }
-  SDLGC* g=g_pad_gc;
-  /* SDL names buttons by Xbox position: A bottom, B right, X left, Y top */
-  static const struct { int sdl, bit; } m[]={{1,0},{0,1},{3,2},{2,3},{7,4},{8,5},{9,6},{10,7},{6,10},{4,11},{13,12},{11,13},{14,14},{12,15}};
-  for(unsigned i=0;i<sizeof m/sizeof m[0];i++) if(sdl.Button(g,m[i].sdl)) *b|=1ull<<m[i].bit;
-  if(sdl.Axis(g,4)>7700) *b|=1ull<<8; if(sdl.Axis(g,5)>7700) *b|=1ull<<9;
+/* a semantic SDL button (A, B, L, R, ZL...) can sit on a different raw index on each Joy-Con */
+static int raw_btn(SDLGC* g, int button){
+  if(!sdl.GetBind) return -1;
+  SWRBind k=sdl.GetBind(g,button);
+  return k.bindType==1? k.value.button : -1; }
+
+static void pad_poll(int n, u64* b, i32* lx, i32* ly, i32* rx, i32* ry){
+  if(!sdl.Init || (n && g_no_pad2)) return;
+  SDLGC** gc=&g_pad_gc[n];
+  if(*gc && !sdl.Attached(*gc)){ sdl.Close(*gc); *gc=NULL; g_pad_idx[n]=-1;
+    g_pads_connected &= ~(n? 2u:1u); g_pad_scan[n]=0; /* rescan immediately, the device may come back with a new index */
+    LOG("controllers: pad%d disconnected\n",n+1); }
+  if(!*gc){ u64 now=plat_ns(); if(now-g_pad_scan[n]<500000000ull) return; g_pad_scan[n]=now;
+    for(int i=0;i<sdl.NumJoysticks();i++){ if(i==g_pad_idx[0] || i==g_pad_idx[1]) continue;
+      if(sdl.IsGameController(i)){ *gc=sdl.Open(i); if(*gc){ g_pad_idx[n]=i; break; } } }
+    if(!*gc) return;
+    g_pads_connected |= n? 2u:1u;
+    const char* nm=sdl.Name(*gc);
+    g_pad_joycon[n]= (nm && strstr(nm,"Joy-Con"))? 1:0;
+    if(nm && strstr(nm,"(L)")) g_pad_left |= 1u<<n;
+    else if(nm && strstr(nm,"(R)")) g_pad_left &= ~(1u<<n);
+    LOG("controllers: pad%d = %s (%s Joy-Con)\n",n+1,nm? nm:"connected",((g_pad_left>>n)&1)? "left":"right");
+    if(sdl.GetJoystick && sdl.NumButtons && sdl.NumAxes && sdl.NumHats && sdl.Mapping){
+      void* jj=sdl.GetJoystick(*gc);
+      if(jj) LOG("controllers: pad%d raw buttons=%d axes=%d hats=%d mapping=%s\n",n+1,
+                 sdl.NumButtons(jj),sdl.NumAxes(jj),sdl.NumHats(jj),sdl.Mapping(*gc)); }
+  }
+  SDLGC* g=*gc;
+  int lside=(g_pad_left>>n)&1;
+  if(lside) g_capture_button=0; else g_home_button=0;
   /* SDL's Y axes point down, the Switch's up */
   i32 x=sdl.Axis(g,0), y=-(i32)sdl.Axis(g,1), x2=sdl.Axis(g,2), y2=-(i32)sdl.Axis(g,3);
   if(y>32767) y=32767; if(y2>32767) y2=32767;
-  if(!*lx && !*ly){ *lx=dz(x); *ly=dz(y); } if(!*rx && !*ry){ *rx=dz(x2); *ry=dz(y2); }
+  void* joy= (g_pad_joycon[n] && sdl.GetJoystick)? sdl.GetJoystick(g) : NULL;
+  if(joy && sdl.JoyButton){ static u64 jlast[2]; static int jseen[2];
+    u64 jb=0; for(int k=0;k<16;k++) if(sdl.JoyButton(joy,k)) jb|=1ull<<k;
+    if(!jseen[n] || jb!=jlast[n]){ jseen[n]=1; jlast[n]=jb; LOG("joy: pad%d buttons=%04x\n",n+1,(unsigned)jb); } }
+  if(joy && sdl.JoyButton){
+    /* Real Switch 1 Joy-Con layout, from hid-nintendo.c and the evdev order measured on Linux.
+       SDL's "leftshoulder:b2 / rightshoulder:b4" is an Xbox-shaped fiction: b2 is actually the
+       left Joy-Con's SL rail button, while b1 and b3 are its real L and ZL buttons.
+       Joy-Con (L): b0 Capture, b1 L, b2 SL, b3 ZL, b4 SR, b5 -, b6 stick,
+                    b7 Up, b8 Down, b9 Left, b10 Right (the four D-pad buttons become X/B/A/Y sideways).
+       Joy-Con (R): b0 B, b1 A, b2 X, b3 Y, b4 SL, b5 R, b6 SR, b7 ZR, b8 +, b9 Home, b10 stick.
+       Held sideways, SL/SR give each Joy-Con its second shoulder pair. */
+    u64 rb=0; for(int k=0;k<16;k++) if(sdl.JoyButton(joy,k)) rb|=1ull<<k;
+#define RBIT(raw, bit) do{ if(rb&(1ull<<(raw))) *b|=1ull<<(bit); }while(0)
+    if(lside){
+      if(rb&(1ull<<0)) g_capture_button=1;
+      RBIT(1,6); RBIT(2,7); RBIT(3,8); RBIT(4,9);      /* L, SL->R, ZL, SR->ZR */
+      RBIT(5,11); RBIT(6,4);                           /* -, stick click */
+      RBIT(7,2); RBIT(8,1); RBIT(9,0); RBIT(10,3);     /* Up->X, Down->B, Left->A, Right->Y */
+    } else {
+      if(rb&(1ull<<9)) g_home_button=1;
+      RBIT(0,1); RBIT(1,0); RBIT(2,2); RBIT(3,3);      /* B, A, X, Y */
+      RBIT(4,6); RBIT(5,7); RBIT(6,8); RBIT(7,9);      /* SL->L, R, SR->ZL, ZR */
+      RBIT(8,10); RBIT(10,5);                          /* +, stick click */
+    }
+#undef RBIT
+  } else {
+    /* SDL names buttons by Xbox position: A bottom, B right, X left, Y top */
+    static const struct { int sdl, bit; } m[]={{1,0},{0,1},{3,2},{2,3},{7,4},{8,5},{9,6},{10,7},{6,10},{4,11},{13,12},{11,13},{14,14},{12,15}};
+    for(unsigned i=0;i<sizeof m/sizeof m[0];i++) if(sdl.Button(g,m[i].sdl)) *b|=1ull<<m[i].bit;
+    if(sdl.Button(g,5)){ if(lside) g_capture_button=1; else g_home_button=1; }
+    if(sdl.Axis(g,4)>7700) *b|=1ull<<8; if(sdl.Axis(g,5)>7700) *b|=1ull<<9;
+  }
+  /* a single Joy-Con (R) reports its stick as the right stick, the (L) as the left one */
+  if((g_pad_left>>n)&1){ if(!*lx && !*ly){ *lx=dz(x); *ly=dz(y); } if(!*rx && !*ry){ *rx=dz(x2); *ry=dz(y2); } }
+  else { if(!*rx && !*ry){ *rx=dz(x); *ry=dz(y); } if(!*lx && !*ly){ *lx=dz(x2); *ly=dz(y2); } }
+  /* while the F6 window is open, log every change in the raw SDL report */
+  if(padtest_on){ static u64 lb[2]; static i32 la[2][6]; static int init;
+    u64 rb=0; i32 ra[6]; for(int k=0;k<16;k++) if(sdl.Button(g,k)) rb|=1ull<<k; for(int k=0;k<6;k++) ra[k]=sdl.Axis(g,k);
+    u64 jb=0; int jh=-1; i32 ja[4]={0,0,0,0};
+    if(joy){ for(int k=0;k<16;k++) if(sdl.JoyButton(joy,k)) jb|=1ull<<k; jh=sdl.Hat(joy,0); for(int k=0;k<4;k++) ja[k]=sdl.JoyAxis(joy,k); }
+    if(!init || rb!=lb[n] || memcmp(ra,la[n],sizeof ra)){ init=1; lb[n]=rb; memcpy(la[n],ra,sizeof ra);
+      LOG("raw: pad%d SDL buttons=%04x axes=%d,%d,%d,%d,%d,%d | joy buttons=%04x hat=%02x axes=%d,%d,%d,%d\n",
+          n+1,(unsigned)rb,ra[0],ra[1],ra[2],ra[3],ra[4],ra[5],(unsigned)jb,jh,ja[0],ja[1],ja[2],ja[3]); } }
+}
+
+/* F9: show exactly what SDL reports and what the Switch HID state we send looks like */
+static void pad_test_dump(void){
+  static const char* bn[]={"A","B","X","Y","Left","Right","Up","Down","ZL","ZR","L","R","+","-","LS","RS"};
+  char t[4096]; size_t n=0;
+#define P(...) do{ int k=snprintf(t+n,sizeof t-n,__VA_ARGS__); if(k>0 && (size_t)k<sizeof t-n) n+=(size_t)k; }while(0)
+  P("Joy-Con raw report (F9)\n\n");
+  for(int i=0;i<2;i++){
+    SDLGC* g=g_pad_gc[i];
+    P("pad%d: %s [%s Joy-Con] %s\n",i+1,g&&sdl.Name? sdl.Name(g):"not connected",
+      ((g_pad_left>>i)&1)? "left":"right", g? "attached":"-");
+    if(g){
+      P("  SDL buttons:"); for(int b=0;b<16;b++) if(sdl.Button(g,b)) P(" %d",b); P("\n");
+      P("  SDL axes:"); for(int a=0;a<6;a++) P(" %d=%d",a,(int)sdl.Axis(g,a)); P("\n");
+    }
+    P("  Switch: buttons=%016llx  L=(%d,%d) R=(%d,%d)\n  pressed:",
+      (unsigned long long)g_pad[i].buttons,g_pad[i].lx,g_pad[i].ly,g_pad[i].rx,g_pad[i].ry);
+    int any=0; for(int b=0;b<16;b++) if((g_pad[i].buttons>>b)&1){ P(" %s",bn[b]); any=1; }
+    if(!any) P(" -"); P("\n\n");
+  }
+  P("System buttons: capture=%u home=%u\n\n",g_capture_button?1:0,g_home_button?1:0);
+  P("F9 = fresh snapshot. The log has the same dump.");
+#undef P
+  LOG("%s\n",t);
+  plat_message(t,0,0);
+}
+
+/* F6 test window: two Joy-Con drawn sideways, as games that use one Joy-Con per player hold them.
+   A circle lights when the matching HID bit is set; labels are the physical buttons and the
+   shoulder/D-pad function they get in that sideways grip. */
+static void padtest_circ(int x, int y, int r, const char* label, int on){
+  XSetForeground(dpy,padtest_gc,on? 0x00ff00 : 0x454545);
+  XFillArc(dpy,padtest_win,padtest_gc,x-r,y-r,2*r,2*r,0,360*64);
+  XSetForeground(dpy,padtest_gc,0xffffff);
+  if(label){
+    int w=strlen(label)*6; /* fixed font: 6 px per glyph */
+    XDrawString(dpy,padtest_win,padtest_gc,x-w/2,y+r+12,label,strlen(label));
+  }
+}
+
+static void padtest_panel(int ox, int side, int pad){
+  u64 b= g_pad[pad].buttons;
+  const int y0=120, w=380, h=150;
+  XSetForeground(dpy,padtest_gc,0x2c3440); XFillRectangle(dpy,padtest_win,padtest_gc,ox,y0,w,h);
+  XSetForeground(dpy,padtest_gc,0x808080); XDrawRectangle(dpy,padtest_win,padtest_gc,ox,y0,w,h);
+  XSetForeground(dpy,padtest_gc,0xffffff);
+  XDrawString(dpy,padtest_win,padtest_gc,ox+10,100,side? "Joy-Con (L) - sideways" : "Joy-Con (R) - sideways",23);
+  XDrawString(dpy,padtest_win,padtest_gc,ox+10,y0+h+55,pad>=0? (g_pad_gc[pad]? "connected" : "disconnected") : "no pad",pad>=0? 9:6);
+  if(side){
+    /* Left Joy-Con turned counter-clockwise: rail on top, stick on the left, D-pad on the right. */
+    padtest_circ(ox+140,y0-8,10,"SL/R", (b>>7)&1);
+    padtest_circ(ox+215,y0-8,10,"SR/ZR",(b>>9)&1);
+    padtest_circ(ox+22,y0+35,11,"L",    (b>>6)&1);
+    padtest_circ(ox+22,y0+110,11,"ZL",  (b>>8)&1);
+    padtest_circ(ox+245,y0+35,11,"Y",   (b>>3)&1);
+    padtest_circ(ox+215,y0+75,11,"X",   (b>>2)&1);
+    padtest_circ(ox+275,y0+75,11,"B",   (b>>1)&1);
+    padtest_circ(ox+245,y0+115,11,"A",  (b>>0)&1);
+    padtest_circ(ox+345,y0+35,10,"Capture",g_capture_button);
+    padtest_circ(ox+345,y0+120,10,"-",   (b>>11)&1);
+    XSetForeground(dpy,padtest_gc,0x909090);
+    XDrawString(dpy,padtest_win,padtest_gc,ox+10,y0+h+30,"Left: rail SL->R, SR->ZR; D-pad X/B/A/Y",42);
+    XSetForeground(dpy,padtest_gc,0xffffff);
+  } else {
+    /* Right Joy-Con turned clockwise: rail on top, face buttons on the left, stick on the right. */
+    padtest_circ(ox+140,y0-8,10,"SL/L", (b>>6)&1);
+    padtest_circ(ox+215,y0-8,10,"SR/ZL",(b>>8)&1);
+    padtest_circ(ox+355,y0+35,11,"R",   (b>>7)&1);
+    padtest_circ(ox+355,y0+115,11,"ZR", (b>>9)&1);
+    padtest_circ(ox+150,y0+35,11,"Y",   (b>>3)&1);
+    padtest_circ(ox+120,y0+80,11,"B",   (b>>1)&1);
+    padtest_circ(ox+180,y0+80,11,"X",   (b>>2)&1);
+    padtest_circ(ox+150,y0+120,11,"A",  (b>>0)&1);
+    padtest_circ(ox+45,y0+35,10,"Home",g_home_button);
+    padtest_circ(ox+45,y0+120,10,"+",  (b>>10)&1);
+    XSetForeground(dpy,padtest_gc,0x909090);
+    XDrawString(dpy,padtest_win,padtest_gc,ox+10,y0+h+30,"Right: rail SL->L, SR->ZL",26);
+    XSetForeground(dpy,padtest_gc,0xffffff);
+  }
+  int sx=side? g_pad[pad].lx : g_pad[pad].rx, sy=side? g_pad[pad].ly : g_pad[pad].ry;
+  int cx=ox+(side? 100:280), cy=y0+75;
+  XSetForeground(dpy,padtest_gc,0x606060); XFillArc(dpy,padtest_win,padtest_gc,cx-28,cy-28,56,56,0,360*64);
+  XSetForeground(dpy,padtest_gc,0xffff00); XFillArc(dpy,padtest_win,padtest_gc,cx+sx/1800-6,cy-sy/1800-6,12,12,0,360*64);
+}
+
+static void padtest_draw(void){
+  if(!padtest_on || !padtest_win) return;
+  XSetForeground(dpy,padtest_gc,0x141414); XFillRectangle(dpy,padtest_win,padtest_gc,0,0,900,480);
+  int p0=((g_pad_left>>0)&1)? 0:1, p1=((g_pad_left>>1)&1)? 0:1;
+  padtest_panel(30,1,p0);
+  padtest_panel(450,0,p1);
+  XSetForeground(dpy,padtest_gc,0x00ff00); XDrawString(dpy,padtest_win,padtest_gc,400,455,"F6 = close",10);
+  XFlush(dpy);
+}
+
+static void padtest_toggle(void){
+  if(!padtest_on){
+    if(!padtest_win){
+      int scr=DefaultScreen(dpy);
+      padtest_win=XCreateSimpleWindow(dpy,RootWindow(dpy,scr),120,100,900,480,0,0x141414,0x141414);
+      XSetWindowAttributes a; memset(&a,0,sizeof a); a.override_redirect=True;
+      XChangeWindowAttributes(dpy,padtest_win,CWOverrideRedirect,&a);
+      XStoreName(dpy,padtest_win,"SwitchRecomp - Joy-Con test (F6)");
+      padtest_gc=XCreateGC(dpy,padtest_win,0,NULL);
+      padtest_font=XLoadFont(dpy,"fixed"); if(padtest_font) XSetFont(dpy,padtest_gc,padtest_font);
+    }
+    XMapRaised(dpy,padtest_win); padtest_on=1; LOG("Joy-Con test opened (F6 closes it, F9 dumps the raw report)\n");
+  } else { XUnmapWindow(dpy,padtest_win); padtest_on=0; LOG("Joy-Con test closed\n"); }
+  XFlush(dpy);
 }
 
 /* ---------------------------------------------------------------- window */
@@ -99,6 +278,8 @@ static const char* HELP=
   "  X / Space = A    Z = B    C = X    V = Y\n"
   "  Q = L   E = R   1 = ZL   3 = ZR   Enter = +   Backspace = -\n\n"
   "F1 = this help   F3 = screenshot   F4 = FPS limit 60 / unlimited   F5 = diagnostic dump (trace)\n"
+  "F6 = Joy-Con test window: press a button and it lights up on the drawing (F6 closes it)\n"
+  "F7 = video recording (Windows only)   F9 = raw SDL Joy-Con report dump (log and message)\n"
   "F8 = instant full-resolution screenshot (PNG in the captures folder)\n"
   "F11 / Alt+Enter = fullscreen   Esc = quit";
 
@@ -208,6 +389,8 @@ static void key_down(XKeyEvent* e){
         plat_mkdir("captures"); FILE* f=fopen("captures/threads.txt","w");   /* written next to the trace */
         if(f){ g_log_redirect=f; kernel_dump_threads(); g_log_redirect=NULL; fclose(f); }
         kernel_dump_threads(); gpu_gl_dump_rts(); } return;
+    case XK_F6: if(once) padtest_toggle(); return;
+    case XK_F9: if(once) pad_test_dump(); return;
     case XK_F4: if(once){ g_opt_fps= g_opt_fps==0? 1 : 0; char t[300]; snprintf(t,sizeof t,"%s  |  FPS limit: %s",g_title,g_opt_fps==0? "unlimited" : "60"); set_title(t);
         extern void ini_set(const char*, const char*); char v[8]; snprintf(v,sizeof v,"%d",g_opt_fps); ini_set("fps_limit",v); } return;
   }
@@ -222,17 +405,29 @@ void video_poll(void){
     else if(e.type==FocusOut) keys_held=0;
     else if(e.type==ConfigureNotify){ g_ww=e.xconfigure.width>0? e.xconfigure.width : 1; g_wh=e.xconfigure.height>0? e.xconfigure.height : 1; }
     else if(e.type==ClientMessage && (Atom)e.xclient.data.l[0]==wm_delete){ LOG("window: closed by the user\n"); g_quit=1; } }
-  u64 k=keys_held, b=k&0xFFFFull;
+  if(sdl.Init){ /* without SDL_PumpEvents SDL never notices a Joy-Con that is plugged back in */
+    if(sdl.PumpEvents) sdl.PumpEvents();
+    sdl.Update(); }
+  u64 k=keys_held, b=k&0xFFFFull, b2=0;
   i32 lx=axis(k,40,42), ly=axis(k,43,41), rx=axis(k,44,46), ry=axis(k,47,45);
-  pad_poll(&b,&lx,&ly,&rx,&ry);
+  i32 lx2=0, ly2=0, rx2=0, ry2=0;
+  pad_poll(0,&b,&lx,&ly,&rx,&ry);
+  pad_poll(1,&b2,&lx2,&ly2,&rx2,&ry2);
   /* stick-as-button bits 16..23 */
   if(lx<-16000) b|=1ull<<16; if(ly>16000) b|=1ull<<17; if(lx>16000) b|=1ull<<18; if(ly<-16000) b|=1ull<<19;
   if(rx<-16000) b|=1ull<<20; if(ry>16000) b|=1ull<<21; if(rx>16000) b|=1ull<<22; if(ry<-16000) b|=1ull<<23;
+  if(lx2<-16000) b2|=1ull<<16; if(ly2>16000) b2|=1ull<<17; if(lx2>16000) b2|=1ull<<18; if(ly2<-16000) b2|=1ull<<19;
+  if(rx2<-16000) b2|=1ull<<20; if(ry2>16000) b2|=1ull<<21; if(rx2>16000) b2|=1ull<<22; if(ry2<-16000) b2|=1ull<<23;
   /* test input: --press=hex --press_at=ms, or --script=ms:hex,ms:hex,... */
   u64 el=(plat_ns()-g_start)/1000000ull;
   if(g_press && el>=g_press_at && el<g_press_at+g_press_len) b|=g_press;
   if(g_script[0]){ const char* p=g_script; while(*p){ u64 t=strtoull(p,(char**)&p,10); if(*p!=':') break; p++; u64 m=strtoull(p,(char**)&p,16); if(el>=t && el<t+g_press_len) b|=m; if(*p==',') p++; } }
-  g_pad.buttons=b; g_pad.lx=lx; g_pad.ly=ly; g_pad.rx=rx; g_pad.ry=ry;
+  g_pad[0].buttons=b; g_pad[0].lx=lx; g_pad[0].ly=ly; g_pad[0].rx=rx; g_pad[0].ry=ry;
+  g_pad[1].buttons=b2; g_pad[1].lx=lx2; g_pad[1].ly=ly2; g_pad[1].rx=rx2; g_pad[1].ry=ry2;
+  { static u64 lb[2]; static int lc[2]; int lim=padtest_on? 1000 : 12; for(int i=0;i<2;i++) if(g_pad[i].buttons!=lb[i] && lc[i]<lim){
+    lb[i]=g_pad[i].buttons; lc[i]++;
+    LOG("input: pad%d buttons=%016llx sticks=%d,%d,%d,%d\n",i+1,(unsigned long long)g_pad[i].buttons,g_pad[i].lx,g_pad[i].ly,g_pad[i].rx,g_pad[i].ry); } }
+  padtest_draw();
 }
 
 void frontend_frame(void){

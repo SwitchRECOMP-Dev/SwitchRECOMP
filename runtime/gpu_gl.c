@@ -2494,7 +2494,7 @@ static void trace_frame(void){
       /* cubemaps and arrays: mean and max of every mip. a level left black (or NaN) shows up here, frontiers lights
          everything from a 128x128 sky cubemap and its shadow cascades are an array */
       if(!t->f.is_int && !t->f.compressed && (t->target==GL_TEXTURE_CUBE_MAP || t->target==GL_TEXTURE_CUBE_MAP_ARRAY || t->target==GL_TEXTURE_2D_ARRAY) && (u64)TW(t)*TH(t)*t->d<=1024*1024*4){
-        glBindTexture(t->target,t->id); GLint ml=0; glGetTexParameteriv(t->target,GL_TEXTURE_MAX_LEVEL,&ml);
+        glBindTexture(t->target,t->id); GLint ml=0; p_glGetTexParameteriv(t->target,GL_TEXTURE_MAX_LEVEL,&ml);
         for(u32 l=0;l<t->levels && l<16;l++){ u32 w=TW(t)>>l, h=TH(t)>>l; if(!w) w=1; if(!h) h=1; u32 nl= t->target==GL_TEXTURE_CUBE_MAP? 6 : t->d;
           size_t n=(size_t)w*h*nl; float* px=malloc(n*16); if(!px) break;
           if(t->f.depth){ glGetTexImage(t->target==GL_TEXTURE_CUBE_MAP? GL_TEXTURE_CUBE_MAP_POSITIVE_X : t->target,(GLint)l,GL_DEPTH_COMPONENT,GL_FLOAT,px); for(size_t k=n;k-->0;){ float v=px[k]; px[k*4]=v; px[k*4+1]=v; px[k*4+2]=v; px[k*4+3]=1; } if(t->target==GL_TEXTURE_CUBE_MAP) n/=6; }
