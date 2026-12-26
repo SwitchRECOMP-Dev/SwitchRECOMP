@@ -219,11 +219,30 @@ static void ring_reset(Ring* r, const VmaBudget* budget) {
     r->used = 0;
 }
 
+/* ScarletNX d89a14f2, adapted to the v190 timeline. A driver may return UINT64_MAX
+   on loss. Do not land results the GPU never wrote. The recording thread can
+   finish one submission before submit() increments g_gval. */
+static int gsem_done(u64* done) {
+    VkResult r = vkGetSemaphoreCounterValue(g_vk.dev, g_gsem, done);
+    u64 issued = __atomic_load_n(&g_gval, __ATOMIC_RELAXED);
+    if (r == VK_ERROR_DEVICE_LOST || (r == VK_SUCCESS && *done > issued + 1))
+        fatal("vulkan: graphics timeline lost at submission %llu (result %d, counter %llu)",
+              (unsigned long long)issued, (int)r, (unsigned long long)(r == VK_SUCCESS ? *done : 0));
+    if (r != VK_SUCCESS) {
+        *done = 0;
+        VK_OK(r);
+        return 0;
+    }
+    return 1;
+}
+
 static void timeline_wait(u64 value) {
     VkSemaphoreWaitInfo wi = {
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &g_gsem, .pValues = &value};
     gpu_wait_note("a graphics submission", value);
-    VK_OK(vkWaitSemaphores(g_vk.dev, &wi, UINT64_MAX));
+    VkResult r = vkWaitSemaphores(g_vk.dev, &wi, UINT64_MAX);
+    if (r != VK_SUCCESS)
+        fatal("vulkan: graphics wait for submission %llu failed (%d)", (unsigned long long)value, (int)r);
     gpu_wait_note(NULL, 0);
 }
 /* the storage results of every submission up to value, which has finished, land in guest memory, in order */
@@ -399,7 +418,7 @@ static void submit(const VkSemaphoreSubmitInfo* xw, const VkSemaphoreSubmitInfo*
     f->last = g_gval;
     /* results of submissions the GPU has finished land now, so a later release doesn't find them pending */
     u64 done = 0;
-    if (VK_OK(vkGetSemaphoreCounterValue(g_vk.dev, g_gsem, &done))) land_through(done < g_gval ? done : g_gval);
+    if (gsem_done(&done)) land_through(done < g_gval ? done : g_gval);
 }
 
 void vk_submit(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore signal) {
@@ -446,7 +465,7 @@ u64 vk_last_submit(void) { return g_gval; }
 void vk_submit_progress(u64* submitted, u64* done) {
     *submitted = __atomic_load_n(&g_gval, __ATOMIC_RELAXED);
     *done = 0;
-    if (g_gsem) VK_OK(vkGetSemaphoreCounterValue(g_vk.dev, g_gsem, done));
+    if (g_gsem) gsem_done(done);
 }
 void vk_wait_submit(u64 value) { timeline_wait(value); }
 void vk_land_through(u64 value) { land_through(value < g_gval ? value : g_gval); }

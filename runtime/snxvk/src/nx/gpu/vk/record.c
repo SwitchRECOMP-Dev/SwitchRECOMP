@@ -37,6 +37,7 @@ static u64 g_head;
 static char g_pad0[64];
 static u64 g_tail;
 static char g_pad1[64];
+static u32 g_rec_tid; /* ScarletNX 403da9d2: recording cannot drain its own packet */
 static int g_sleep; /* the consumer waits on g_cv for more */
 static PMutex g_m;
 static PCond g_cv;
@@ -44,6 +45,7 @@ static PCond g_cv;
 static void rec_thread(void* arg) {
     u64 tail = 0;
     (void)arg;
+    __atomic_store_n(&g_rec_tid, plat_tid(), __ATOMIC_RELEASE);
     (void)g_pad0;
     (void)g_pad1;
     for (;;) {
@@ -148,6 +150,7 @@ static void rec_commit(void) {
 
 void vk_rec_sync(void) {
     if (g_rec <= 0) return;
+    if (__atomic_load_n(&g_rec_tid, __ATOMIC_ACQUIRE) == plat_tid()) return;
     vk_lock(); /* no command is added meanwhile */
     publish();
     while (__atomic_load_n(&g_tail, __ATOMIC_ACQUIRE) != g_pending) plat_yield();
@@ -182,7 +185,9 @@ typedef struct {
 } Submit;
 static void submit_run(const void* p) {
     const Submit* x = p;
-    VK_OK(vkEndCommandBuffer(x->cb));
+    VkResult end = vkEndCommandBuffer(x->cb);
+    if (end != VK_SUCCESS)
+        fatal("vulkan: ending graphics submission %llu failed (%d)", (unsigned long long)x->value, (int)end);
     VkCommandBufferSubmitInfo c = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = x->cb};
     VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
                         .waitSemaphoreInfoCount = x->nw,
@@ -202,19 +207,14 @@ static void submit_run(const void* p) {
                                       .pSemaphores = &x->timeline, .pValues = &x->value};
             swr_vk_crumb("gpu: running submission %llu", (unsigned long long)x->value);
             VkResult g = vkWaitSemaphores(g_vk.dev, &wi, 5000000000ull);
+            if (g == VK_ERROR_DEVICE_LOST) fatal("vulkan: device lost waiting on submission %llu", (unsigned long long)x->value);
             swr_vk_crumb("gpu: submission %llu %s (%d)", (unsigned long long)x->value, g == VK_SUCCESS ? "done" : g == VK_TIMEOUT ? "still running after 5 s" : "failed", (int)g);
         }
     }
-    if (r == VK_ERROR_DEVICE_LOST) fatal("vulkan: the GPU device was lost (driver reset or crash)");
-    VK_OK(r);
-    /* a timeline of FFmpeg's never reaching its value would hang its decoder for good */
-    if (r != VK_SUCCESS && x->ns > 1 && x->s[1].value)
-        fatal("vulkan: a submission FFmpeg's Vulkan Video decoder waits for failed");
-    if (r != VK_SUCCESS) { /* never signaled by the GPU: the host signals it, so waits for it and later ones end */
-        VkSemaphoreSignalInfo ss = {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = x->timeline, .value = x->value};
-        VK_OK(vkSignalSemaphore(g_vk.dev, &ss));
-    }
+    /* A host signal for a rejected submission would let its consumers
+       (including FFmpeg) read unwritten data as if the GPU had finished. */
+    if (r != VK_SUCCESS)
+        fatal("vulkan: graphics submission %llu failed (%d)", (unsigned long long)x->value, (int)r);
 }
 void vk_rec_submit(VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw, const VkSemaphoreSubmitInfo* s,
                    u32 ns) {

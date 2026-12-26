@@ -239,12 +239,16 @@ static u64 arena_alloc(u64 size) {
 /* submits the batch without waiting; it signals g_vk_csem with the next value */
 static void cs_submit(void) {
     if (!g_recording) return;
-    vmaFlushAllocation(g_vk.vma, g_ar_mem, 0, VK_WHOLE_SIZE); /* the arena may not be host coherent */
-    VK_OK(vkEndCommandBuffer(g_ccb));
+    /* ScarletNX e1ceb819: publish the batch count atomically. A failed
+       command must never look like a completed batch to a waiting reader. */
+    VkResult r = vmaFlushAllocation(g_vk.vma, g_ar_mem, 0, VK_WHOLE_SIZE);
+    if (r != VK_SUCCESS) fatal("vulkan: compute upload flush failed (%d)", (int)r);
+    r = vkEndCommandBuffer(g_ccb);
+    if (r != VK_SUCCESS) fatal("vulkan: ending the compute batch failed (%d)", (int)r);
     VkCommandBufferSubmitInfo c = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = g_ccb};
     VkSemaphoreSubmitInfo sig = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
                                  .semaphore = g_vk_csem,
-                                 .value = ++g_cval,
+                                 .value = __atomic_add_fetch(&g_cval, 1, __ATOMIC_RELAXED),
                                  .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
     VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
                         .commandBufferInfoCount = 1,
@@ -252,15 +256,11 @@ static void cs_submit(void) {
                         .signalSemaphoreInfoCount = 1,
                         .pSignalSemaphoreInfos = &sig};
     vk_rec_queue(g_vk.compute); /* after the graphics submissions before it, when the queue is theirs too */
-    VkResult r = vkQueueSubmit2(g_vk.compute, 1, &si, VK_NULL_HANDLE);
-    if (r == VK_ERROR_DEVICE_LOST) fatal("vulkan: the GPU device was lost (driver reset or crash)");
+    r = vkQueueSubmit2(g_vk.compute, 1, &si, VK_NULL_HANDLE);
+    if (r != VK_SUCCESS)
+        fatal("vulkan: compute submission %llu failed (%d)", (unsigned long long)sig.value, (int)r);
     g_recording = 0;
     g_inflight = 1;
-    if (!VK_OK(r)) { /* never signaled by the GPU: the host signals it, so waits for it end */
-        VkSemaphoreSignalInfo ss = {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = g_vk_csem, .value = g_cval};
-        VK_OK(vkSignalSemaphore(g_vk.dev, &ss));
-    }
 }
 static void cs_wait(u64 value) {
     VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
@@ -269,13 +269,18 @@ static void cs_wait(u64 value) {
                               .pValues = &value};
     u64 t0 = plat_ns();
     gpu_wait_note("a compute batch", value);
-    VK_OK(vkWaitSemaphores(g_vk.dev, &wi, UINT64_MAX));
+    /* Follow ScarletNX vk_wait_semaphore (d89a14f2). Both landing paths
+       read the mapped result as soon as this function returns. */
+    VkResult r = vkWaitSemaphores(g_vk.dev, &wi, UINT64_MAX);
+    if (r != VK_SUCCESS)
+        fatal("vulkan: compute wait for batch %llu failed (%d)", (unsigned long long)value, (int)r);
     gpu_wait_note(NULL, 0);
     __atomic_add_fetch(&g_vk_cs_wait_ns, plat_ns() - t0, __ATOMIC_RELAXED);
 }
 /* the arena's results that changed, into guest memory, after its batch is done */
 static void cs_write_back(VmaAllocation mem, const u8* ar, const u8* org, const CsOut* out, int nout) {
-    vmaInvalidateAllocation(g_vk.vma, mem, 0, VK_WHOLE_SIZE);
+    VkResult r = vmaInvalidateAllocation(g_vk.vma, mem, 0, VK_WHOLE_SIZE);
+    if (r != VK_SUCCESS) fatal("vulkan: compute readback invalidate failed (%d)", (int)r);
     for (int i = 0; i < nout; i++) vk_write_changed(out[i].addr, ar + out[i].off, org + out[i].off, out[i].size);
 }
 /* an arena whose batch has landed: draws that read it may still run (gfx), so it waits for their frame like the
@@ -468,7 +473,18 @@ void vk_compute_wait(u64 value) {
 void vk_compute_progress(u64* submitted, u64* done) {
     *submitted = __atomic_load_n(&g_cval, __ATOMIC_RELAXED);
     *done = 0;
-    if (g_vk_csem) VK_OK(vkGetSemaphoreCounterValue(g_vk.dev, g_vk_csem, done));
+    if (!g_vk_csem) return;
+    VkResult r = vkGetSemaphoreCounterValue(g_vk.dev, g_vk_csem, done);
+    /* The counter can advance during the query. Unlike graphics, compute
+       publishes the new number before calling vkQueueSubmit2. */
+    *submitted = __atomic_load_n(&g_cval, __ATOMIC_RELAXED);
+    if (r == VK_ERROR_DEVICE_LOST || (r == VK_SUCCESS && *done > *submitted))
+        fatal("vulkan: compute timeline lost at batch %llu (result %d, counter %llu)",
+              (unsigned long long)*submitted, (int)r, (unsigned long long)(r == VK_SUCCESS ? *done : 0));
+    if (r != VK_SUCCESS) {
+        *done = 0;
+        VK_OK(r);
+    }
 }
 void vk_compute_land_through(u64 value) {
     vk_lock();
